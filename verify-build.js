@@ -259,6 +259,16 @@ assert(!/\?auth=\$\{encodeURIComponent/.test(jsContent), 'main.js removed ?auth=
 const dbRules = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'database.rules.json'), 'utf-8'));
 assert(dbRules.rules?.ishmt_master_blueprint?.['.write'] !== 'auth != null', 'database.rules.json restricts blueprint writes beyond auth != null');
 assert(Boolean(dbRules.rules?.gallery_engagement), 'database.rules.json defines validated gallery_engagement rules');
+assert(Boolean(dbRules.rules?.comment_audit) && Boolean(dbRules.rules?.blocked_commenters) && Boolean(dbRules.rules?.gallery_settings), 'database.rules.json defines comment_audit, blocked_commenters, and gallery_settings moderation rules');
+
+// 15. Gallery Comment Identity, Google Sign-In & Profanity Moderation Checks
+assert(htmlContent.includes('id="gallery-modal-auth-bar"'), 'index.html defines #gallery-modal-auth-bar for verified comment sign-in');
+assert(htmlContent.includes('id="gallery-modal-comment-notice"'), 'index.html defines #gallery-modal-comment-notice');
+assert(jsContent.includes('const ModerationFilter'), 'main.js defines ModerationFilter anti-vulgarity and spam filter');
+assert(jsContent.includes('loginWithGoogleForComment'), 'main.js defines AuthService.loginWithGoogleForComment');
+assert(jsContent.includes('resolveAdminClaim'), 'main.js distinguishes verified admin sessions from Google commenter accounts');
+assert(jsContent.includes('comment_audit'), 'main.js records verified commenter emails in admin-only comment_audit');
+assert(jsContent.includes('blocked_commenters'), 'main.js supports blocking repeat-offender commenters');
 
 console.log('\n----------------------------------------');
 if (errors.length === 0) {

@@ -7048,3 +7048,164 @@ body.loading-state {
   opacity: 0;
   pointer-events: none;
 }
+
+/* Gallery Comment Identity, Google Auth & Admin Moderation */
+.gallery-auth-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.5rem;
+  padding: 0.4rem 0.65rem;
+  background: #F9FAFB;
+  border: 1px solid #E5E7EB;
+  border-radius: 6px;
+  font-size: 0.78rem;
+  color: #374151;
+}
+
+.gallery-auth-hint {
+  color: #4B5563;
+  font-weight: 500;
+}
+
+.gallery-verified-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-weight: 600;
+  color: #065F46;
+  background: #ECFDF5;
+  border: 1px solid #A7F3D0;
+  padding: 0.15rem 0.5rem;
+  border-radius: 9999px;
+  font-size: 0.72rem;
+}
+
+.gallery-google-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.35rem 0.75rem;
+  background: #FFFFFF;
+  color: #1F2937;
+  border: 1px solid #D1D5DB;
+  border-radius: 6px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.gallery-google-btn:hover {
+  background: #F3F4F6;
+  border-color: #9CA3AF;
+}
+
+.gallery-signout-link {
+  background: none;
+  border: none;
+  color: #6B7280;
+  font-size: 0.74rem;
+  text-decoration: underline;
+  cursor: pointer;
+  padding: 0;
+}
+
+.gallery-signout-link:hover {
+  color: #111827;
+}
+
+.gallery-comment-notice {
+  font-size: 0.76rem;
+  padding: 0.4rem 0.65rem;
+  border-radius: 6px;
+  margin-bottom: 0.5rem;
+  background: #FEF2F2;
+  color: #991B1B;
+  border: 1px solid #FECACA;
+}
+
+.gallery-comment-admin-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.3rem;
+}
+
+.gallery-comment-identity-tag {
+  font-size: 0.7rem;
+  color: #1D4ED8;
+  background: #EFF6FF;
+  border: 1px solid #BFDBFE;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+}
+
+.gallery-pending-pill {
+  font-size: 0.68rem;
+  font-weight: 700;
+  color: #92400E;
+  background: #FEF3C7;
+  border: 1px solid #FDE68A;
+  padding: 0.1rem 0.4rem;
+  border-radius: 4px;
+}
+
+.gallery-comment-mod-btn {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.12rem 0.45rem;
+  border-radius: 4px;
+  border: 1px solid #E5E7EB;
+  background: #FFFFFF;
+  cursor: pointer;
+}
+
+.gallery-comment-mod-btn.approve {
+  color: #065F46;
+  border-color: #A7F3D0;
+  background: #ECFDF5;
+}
+
+.gallery-comment-mod-btn.delete {
+  color: #B91C1C;
+  border-color: #FECACA;
+  background: #FEF2F2;
+}
+
+.gallery-comment-mod-btn.block {
+  color: #7C2D12;
+  border-color: #FED7AA;
+  background: #FFF7ED;
+}
+
+.gallery-moderation-bar {
+  margin-top: 1.5rem;
+  padding: 1rem 1.25rem;
+  background: #F9FAFB;
+  border: 1px solid #E5E7EB;
+  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.gallery-moderation-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1.25rem;
+  align-items: center;
+}
+
+.gallery-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #1F2937;
+  cursor: pointer;
+}

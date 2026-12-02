@@ -11,6 +11,37 @@
         ".write": false
       }
     },
+    "gallery_settings": {
+      ".read": true,
+      ".write": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
+      "commentsEnabled": {
+        ".validate": "newData.isBoolean()"
+      },
+      "requireApproval": {
+        ".validate": "newData.isBoolean()"
+      },
+      "$other": {
+        ".validate": false
+      }
+    },
+    "blocked_commenters": {
+      ".read": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || (auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)))",
+        ".write": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
+        ".validate": "newData.isBoolean() || (newData.hasChildren(['uid', 'blockedAt']) && newData.child('uid').isString())"
+      }
+    },
+    "comment_audit": {
+      ".read": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
+      "$commentId": {
+        ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && newData.exists() && auth != null && auth.token.email_verified === true && root.child('gallery_settings').child('commentsEnabled').val() !== false && !root.child('blocked_commenters').child(auth.uid).exists() && newData.child('uid').val() === auth.uid && newData.child('email').val() === auth.token.email)",
+        ".validate": "newData.hasChildren(['uid', 'email', 'name', 'postId', 'createdAt']) && newData.child('uid').isString() && newData.child('uid').val().length > 0 && newData.child('uid').val().length <= 128 && newData.child('email').isString() && newData.child('email').val().length >= 3 && newData.child('email').val().length <= 254 && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 60 && newData.child('postId').isString() && newData.child('postId').val().length > 0 && newData.child('postId').val().length <= 100 && newData.child('createdAt').isString() && newData.child('createdAt').val().length > 0 && newData.child('createdAt').val().length <= 64",
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
     "gallery_engagement": {
       ".read": true,
       "$postId": {
@@ -20,8 +51,8 @@
         },
         "comments": {
           "$commentId": {
-            ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && newData.exists())",
-            ".validate": "newData.hasChildren(['id', 'name', 'text', 'timestamp']) && newData.child('id').isString() && newData.child('id').val().length > 0 && newData.child('id').val().length <= 100 && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 40 && newData.child('text').isString() && newData.child('text').val().length >= 1 && newData.child('text').val().length <= 240 && newData.child('timestamp').isString() && newData.child('timestamp').val().length > 0 && newData.child('timestamp').val().length <= 64",
+            ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && newData.exists() && auth != null && auth.token.email_verified === true && root.child('gallery_settings').child('commentsEnabled').val() !== false && !root.child('blocked_commenters').child(auth.uid).exists() && root.child('comment_audit').child($commentId).child('uid').val() === auth.uid && newData.child('uid').val() === auth.uid && (root.child('gallery_settings').child('requireApproval').val() !== true || newData.child('status').val() === 'pending'))",
+            ".validate": "newData.hasChildren(['id', 'uid', 'name', 'text', 'timestamp', 'createdAt', 'status']) && newData.child('id').isString() && newData.child('id').val().length > 0 && newData.child('id').val().length <= 100 && newData.child('uid').isString() && newData.child('uid').val().length > 0 && newData.child('uid').val().length <= 128 && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 60 && newData.child('text').isString() && newData.child('text').val().length >= 2 && newData.child('text').val().length <= 240 && !newData.child('text').val().matches(/.*(https?:\\/\\/|www\\.).*/i) && newData.child('timestamp').isString() && newData.child('timestamp').val().length > 0 && newData.child('timestamp').val().length <= 64 && newData.child('createdAt').isString() && newData.child('createdAt').val().length > 0 && newData.child('createdAt').val().length <= 64 && (newData.child('status').val() === 'approved' || newData.child('status').val() === 'pending')",
             "$other": {
               ".validate": false
             }

@@ -787,6 +787,98 @@
   };
 
   // ==========================================================================
+  // 2B. CONTENT MODERATION & ANTI-VULGARITY FILTER
+  // ==========================================================================
+  const COMMENT_COOLDOWN_KEY = 'ishmt_comment_cooldown_v1';
+  const COMMENT_COOLDOWN_MS = 15000;
+
+  const ModerationFilter = {
+    BLOCKED_TERMS: [
+      'fuck', 'fucker', 'fucking', 'fucked', 'motherfucker', 'fuk', 'fcuk', 'fack', 'fvck', 'phuck', 'mf', 'wtf',
+      'shit', 'shyt', 'bullshit', 'bitch', 'bitches', 'bich', 'biatch', 'asshole', 'azzhole', 'bastard', 'dick',
+      'dickhead', 'cock', 'pussy', 'cunt', 'whore', 'slut', 'skank',
+      'porn', 'porno', 'xxx', 'nude', 'nudes', 'sex', 'sexy', 'boobs',
+      'tits', 'penis', 'vagina', 'horny', 'rape', 'rapist', 'molest',
+      'retard', 'retarded', 'faggot', 'nigger', 'nigga', 'kill yourself',
+      'kys', 'suicide', 'myre', 'myran', 'punda', 'poori', 'thendi',
+      'kunna', 'thayoli', 'oothi', 'poda patti', 'madarchod', 'behenchod',
+      'bhenchod', 'bhosdike', 'chutiya', 'gaand', 'gandu', 'randi', 'harami',
+      'kamina', 'lauda', 'lund', 'bsdk', 'mc', 'bc'
+    ],
+
+    MASKED_PATTERNS: [
+      /\bf[*@#$_.-]+c?k(?:er|ing|ed)?\b/i,
+      /\bb[*@#$_.-]+tch(?:es|ing)?\b/i,
+      /\bsh[*@#$_.-]+t+\b/i,
+      /\ba[*@#$_.-]{2,}h?o?l?e?\b/i,
+      /\bd[*@#$_.-]+ck\b/i
+    ],
+
+    normalizeForScan(text) {
+      const leetMap = { '@': 'a', '4': 'a', '3': 'e', '1': 'i', '!': 'i', '0': 'o', '$': 's', '5': 's', '7': 't' };
+      const stripped = String(text || '')
+        .replace(/[\u200B-\u200D\uFEFF]/g, '')
+        .toLowerCase()
+        .replace(/[@431!0$57]/g, ch => leetMap[ch] || ch);
+      const spacedCollapsed = stripped.replace(/\b([a-z])(?:\s|[._*-])+(?=[a-z]\b)/g, '$1');
+      const deduped = spacedCollapsed.replace(/(.)\1+/g, '$1');
+      return { rawLower: String(text || '').toLowerCase(), spacedCollapsed, deduped };
+    },
+
+    validateComment(rawText, isAdmin = false) {
+      const cleaned = String(rawText || '').trim().replace(/\s+/g, ' ');
+      if (cleaned.length < 2) {
+        return { ok: false, reason: 'Comment must be at least 2 characters long.' };
+      }
+      if (cleaned.length > 240) {
+        return { ok: false, reason: 'Comment cannot exceed 240 characters.' };
+      }
+
+      if (!isAdmin) {
+        // 1. Block URLs / phishing / external spam links
+        if (/(https?:\/\/|www\.|[a-z0-9-]+\.(com|net|org|xyz|ru|tk|cn|info|click|link|top|gq)\b|t\.me\/|chat\.whatsapp\.com)/i.test(cleaned)) {
+          return { ok: false, reason: 'External links or promotional URLs are not permitted in gallery comments.' };
+        }
+
+        // 2. Profanity / vulgarity / slur detection on word boundaries (avoids false positives like "class", "mass", "transfer")
+        const { rawLower, spacedCollapsed, deduped } = this.normalizeForScan(cleaned);
+        for (const maskRe of this.MASKED_PATTERNS) {
+          if (maskRe.test(rawLower)) {
+            return { ok: false, reason: 'Comment blocked: Please keep discussions respectful, academic, and free of offensive language.' };
+          }
+        }
+        for (const term of this.BLOCKED_TERMS) {
+          const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const dedupedTerm = term.replace(/(.)\1+/g, '$1').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const reRaw = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i');
+          const reDedup = new RegExp(`(?:^|[^a-z0-9])${dedupedTerm}(?:$|[^a-z0-9])`, 'i');
+          if (reRaw.test(rawLower) || reRaw.test(spacedCollapsed) || reDedup.test(deduped)) {
+            return { ok: false, reason: 'Comment blocked: Please keep discussions respectful, academic, and free of offensive language.' };
+          }
+        }
+
+        // 3. Enforce per-user comment cooldown (15 seconds)
+        try {
+          const lastAt = Number(localStorage.getItem(COMMENT_COOLDOWN_KEY) || '0');
+          const remainingMs = COMMENT_COOLDOWN_MS - (Date.now() - lastAt);
+          if (Number.isFinite(lastAt) && remainingMs > 0) {
+            const secs = Math.ceil(remainingMs / 1000);
+            return { ok: false, reason: `Please wait ${secs}s before posting another comment.` };
+          }
+        } catch (_) {}
+      }
+
+      return { ok: true, text: cleaned };
+    },
+
+    markCommentPosted() {
+      try {
+        localStorage.setItem(COMMENT_COOLDOWN_KEY, String(Date.now()));
+      } catch (_) {}
+    }
+  };
+
+  // ==========================================================================
   // 3. CENTRAL DATA STORE (localStorage + Real-time Cross-tab Sync)
   // ==========================================================================
   const STORAGE_KEY = 'ishmt_site_blueprint_v25_events_synced';
@@ -811,6 +903,9 @@
     rtdb: null,
     isFirebaseReady: false,
     galleryEngagement: {},
+    gallerySettings: { commentsEnabled: true, requireApproval: false },
+    blockedCommenters: {},
+    commentAudit: {},
     _localEngagementFallback: {},
 
     init() {
@@ -901,10 +996,10 @@
       this.syncFromCloud();
       this.syncGalleryEngagementFromCloud();
 
-      // Wait for verified Firebase Auth readiness before auto-seeding an empty cloud
+      // Wait for verified Firebase Admin Auth readiness before auto-seeding an empty cloud
       if (typeof AuthService !== 'undefined' && AuthService.waitForAuthReady) {
         AuthService.waitForAuthReady().then(async (user) => {
-          if (!user) return;
+          if (!user || !AuthService.isAuthenticated()) return;
           try {
             const checkRes = await fetch(`${FIREBASE_CONFIG.databaseURL}/ishmt_master_blueprint.json`);
             if (!checkRes.ok) return;
@@ -985,8 +1080,12 @@
       } catch (_) {}
     },
 
-    getGalleryPostStats(post) {
-      if (!post) return { likes: 0, likedByMe: false, comments: [] };
+    getGalleryPostStats(post, includePending = false) {
+      if (!post) return { likes: 0, likedByMe: false, comments: [], pendingCount: 0 };
+      const isAdmin = typeof AuthService !== 'undefined' && AuthService.isAuthenticated();
+      const showPending = includePending || isAdmin;
+      const currentUid = typeof AuthService !== 'undefined' && AuthService.getCommentUser() ? AuthService.getCommentUser().uid : null;
+
       const eng = (this.galleryEngagement && isPlainObject(this.galleryEngagement[post.id])) ? this.galleryEngagement[post.id] : {};
       const localEng = (this._localEngagementFallback && isPlainObject(this._localEngagementFallback[post.id])) ? this._localEngagementFallback[post.id] : {};
 
@@ -998,12 +1097,15 @@
 
       const baseComments = Array.isArray(post.comments) ? post.comments : [];
       const seenIds = new Set();
-      const mergedComments = [];
+      const allComments = [];
 
       baseComments.forEach(c => {
         if (c && c.id && !seenIds.has(c.id)) {
           seenIds.add(c.id);
-          mergedComments.push(c);
+          allComments.push({
+            ...c,
+            status: c.status || 'approved'
+          });
         }
       });
 
@@ -1024,92 +1126,115 @@
       }
 
       Object.values(extraMap)
-        .sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')))
+        .sort((a, b) => String(a.createdAt || a.id || '').localeCompare(String(b.createdAt || b.id || '')))
         .forEach(c => {
           if (c && c.id && !seenIds.has(c.id) && typeof c.text === 'string') {
             seenIds.add(c.id);
-            mergedComments.push({
+            allComments.push({
               id: String(c.id),
-              name: String(c.name || 'Visitor').slice(0, 40),
+              uid: typeof c.uid === 'string' ? c.uid : '',
+              name: String(c.name || 'Student').slice(0, 60),
               text: String(c.text).slice(0, 240),
-              timestamp: String(c.timestamp || 'Recently')
+              timestamp: String(c.timestamp || 'Recently'),
+              createdAt: typeof c.createdAt === 'string' ? c.createdAt : '',
+              status: c.status === 'pending' ? 'pending' : 'approved'
             });
           }
         });
 
-      return { likes, likedByMe, comments: mergedComments };
+      const pendingCount = allComments.filter(c => c.status === 'pending').length;
+      const visibleComments = allComments.filter(c => {
+        if (c.status !== 'pending') return true;
+        if (showPending) return true;
+        return Boolean(currentUid && c.uid && c.uid === currentUid);
+      });
+
+      return { likes, likedByMe, comments: visibleComments, pendingCount };
     },
 
-    toggleGalleryLike(postId, forceHeart = false) {
-      if (!postId) return null;
+    getCommentIdentityMeta(comment) {
+      if (!comment) return null;
+      const audit = (this.commentAudit && this.commentAudit[comment.id]) || null;
+      if (audit && audit.email) {
+        return { email: audit.email, uid: audit.uid || comment.uid || '' };
+      }
+      if (comment.uid) {
+        return { email: '', uid: comment.uid };
+      }
+      return null;
+    },
+
+    isCurrentUserBlockedToComment() {
+      const user = typeof AuthService !== 'undefined' && AuthService.getCommentUser();
+      if (!user || !user.uid) return false;
+      return Boolean(this.blockedCommenters && this.blockedCommenters[user.uid]);
+    },
+
+    async postGalleryComment(postId, text) {
+      if (!postId) return { ok: false, reason: 'Invalid gallery post.' };
       const bp = this.get();
       const post = (bp.galleryData && bp.galleryData.posts || []).find(p => p.id === postId);
-      if (!post) return null;
+      if (!post) return { ok: false, reason: 'Gallery post not found.' };
 
-      const wasLiked = this.isPostLikedByMe(postId);
-      if (forceHeart && wasLiked) {
-        return this.getGalleryPostStats(post);
+      const isAdmin = typeof AuthService !== 'undefined' && AuthService.isAuthenticated();
+      const commentUser = typeof AuthService !== 'undefined' ? AuthService.getCommentUser() : null;
+
+      if (!commentUser) {
+        return { ok: false, requireAuth: true, reason: 'Please sign in with your Google account to post a comment.' };
+      }
+      if (commentUser.emailVerified === false) {
+        return { ok: false, reason: 'Your account email must be verified before commenting.' };
+      }
+      if (!isAdmin && this.gallerySettings && this.gallerySettings.commentsEnabled === false) {
+        return { ok: false, reason: 'Comments are currently disabled by Chapter Admin.' };
+      }
+      if (!isAdmin && this.isCurrentUserBlockedToComment()) {
+        return { ok: false, reason: 'Commenting privileges for this account have been restricted by Chapter Admin.' };
       }
 
-      const newLiked = forceHeart ? true : !wasLiked;
-      const delta = newLiked ? 1 : -1;
-      this.setPostLikedByMe(postId, newLiked);
-
-      if (!this.galleryEngagement[postId] || !isPlainObject(this.galleryEngagement[postId])) {
-        this.galleryEngagement[postId] = {};
+      const modResult = ModerationFilter.validateComment(text, isAdmin);
+      if (!modResult.ok) {
+        return { ok: false, reason: modResult.reason };
       }
-      const curLocal = typeof this.galleryEngagement[postId].likes === 'number'
-        ? this.galleryEngagement[postId].likes
-        : ((this._localEngagementFallback[postId] && typeof this._localEngagementFallback[postId].likes === 'number')
-            ? this._localEngagementFallback[postId].likes
-            : 0);
-      const nextLocal = Math.max(0, curLocal + delta);
-      this.galleryEngagement[postId].likes = nextLocal;
 
-      if (!this._localEngagementFallback[postId]) this._localEngagementFallback[postId] = {};
-      this._localEngagementFallback[postId].likes = nextLocal;
-      this._saveLocalEngagementFallback();
+      const requireApproval = !isAdmin && this.gallerySettings && this.gallerySettings.requireApproval === true;
+      const nowIso = new Date().toISOString();
+      const cleanName = String(commentUser.displayName || (commentUser.email ? commentUser.email.split('@')[0] : 'Student')).trim().slice(0, 60) || 'Student';
+      const newComment = {
+        id: 'c-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        uid: commentUser.uid,
+        name: cleanName,
+        text: modResult.text,
+        timestamp: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+        createdAt: nowIso,
+        status: requireApproval ? 'pending' : 'approved'
+      };
+      const auditEntry = {
+        uid: commentUser.uid,
+        email: commentUser.email || '',
+        name: cleanName,
+        postId,
+        createdAt: nowIso
+      };
 
       if (this.rtdb) {
         try {
-          this.rtdb.ref(`gallery_engagement/${postId}/likes`).transaction(
-            (cur) => Math.max(0, (typeof cur === 'number' ? cur : 0) + delta),
-            (err, committed, snapshot) => {
-              if (err) {
-                console.warn('[SiteStore] RTDB like transaction notice:', err.message || err);
-                return;
-              }
-              if (committed && snapshot) {
-                if (!this.galleryEngagement[postId]) this.galleryEngagement[postId] = {};
-                this.galleryEngagement[postId].likes = snapshot.val() || 0;
-                this.refreshGalleryEngagementDom(postId);
-              }
-            }
-          );
+          // 1. Write private audit metadata first (enforced by database.rules.json before public comment write)
+          await this.rtdb.ref(`comment_audit/${newComment.id}`).set(auditEntry);
+          // 2. Write public engagement comment
+          await this.rtdb.ref(`gallery_engagement/${postId}/comments/${newComment.id}`).set(newComment);
         } catch (err) {
-          console.warn('[SiteStore] RTDB like fallback:', err && err.message ? err.message : err);
+          console.warn('[SiteStore] RTDB comment rejected:', err && err.message ? err.message : err);
+          // Clean up orphan audit entry if comment write failed
+          try { await this.rtdb.ref(`comment_audit/${newComment.id}`).remove(); } catch (_) {}
+          return {
+            ok: false,
+            reason: (err && /permission/i.test(err.message || ''))
+              ? 'Comment rejected by server security rules. Ensure Firebase rules are published and your account is permitted.'
+              : 'Unable to save comment right now. Please try again.'
+          };
         }
       }
-
-      return this.getGalleryPostStats(post);
-    },
-
-    postGalleryComment(postId, name, text) {
-      if (!postId) return null;
-      const bp = this.get();
-      const post = (bp.galleryData && bp.galleryData.posts || []).find(p => p.id === postId);
-      if (!post) return null;
-
-      const cleanName = String(name || 'Visitor').trim().slice(0, 40) || 'Visitor';
-      const cleanText = String(text || '').trim().slice(0, 240);
-      if (!cleanText) return null;
-
-      const newComment = {
-        id: 'c-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
-        name: cleanName,
-        text: cleanText,
-        timestamp: 'Just now'
-      };
 
       if (!this.galleryEngagement[postId] || !isPlainObject(this.galleryEngagement[postId])) {
         this.galleryEngagement[postId] = {};
@@ -1118,34 +1243,150 @@
         this.galleryEngagement[postId].comments = {};
       }
       this.galleryEngagement[postId].comments[newComment.id] = newComment;
-
-      if (!this._localEngagementFallback[postId]) this._localEngagementFallback[postId] = {};
-      if (!isPlainObject(this._localEngagementFallback[postId].comments)) {
-        this._localEngagementFallback[postId].comments = {};
+      if (isAdmin) {
+        this.commentAudit[newComment.id] = auditEntry;
       }
-      this._localEngagementFallback[postId].comments[newComment.id] = newComment;
-      this._saveLocalEngagementFallback();
 
-      (async () => {
-        try {
-          if (this.rtdb) {
-            await this.rtdb.ref(`gallery_engagement/${postId}/comments/${newComment.id}`).set(newComment);
-          } else {
-            const res = await fetch(`${FIREBASE_CONFIG.databaseURL}/gallery_engagement/${encodeURIComponent(postId)}/comments/${encodeURIComponent(newComment.id)}.json`, {
-              method: 'PUT',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(newComment)
-            });
-            if (!res.ok) {
-              console.warn('[SiteStore] RTDB comment REST PUT notice:', res.status);
-            }
-          }
-        } catch (err) {
-          console.warn('[SiteStore] RTDB comment write notice (offline or rules pending):', err && err.message ? err.message : err);
+      ModerationFilter.markCommentPosted();
+      return { ok: true, comment: newComment, pending: newComment.status === 'pending' };
+    },
+
+    async approveGalleryComment(postId, commentId) {
+      if (!AuthService.isAuthenticated() || !postId || !commentId) return false;
+      try {
+        if (this.rtdb) {
+          await this.rtdb.ref(`gallery_engagement/${postId}/comments/${commentId}/status`).set('approved');
         }
-      })();
+        if (this.galleryEngagement[postId]?.comments?.[commentId]) {
+          this.galleryEngagement[postId].comments[commentId].status = 'approved';
+        }
+        this.refreshGalleryEngagementDom(postId);
+        App.showToast('Comment approved and published.');
+        return true;
+      } catch (err) {
+        App.showToast('Failed to approve comment: ' + (err.message || 'Permission denied'));
+        return false;
+      }
+    },
 
-      return newComment;
+    async deleteGalleryComment(postId, commentId) {
+      if (!AuthService.isAuthenticated() || !postId || !commentId) return false;
+      try {
+        if (this.rtdb) {
+          await this.rtdb.ref(`gallery_engagement/${postId}/comments/${commentId}`).remove();
+          await this.rtdb.ref(`comment_audit/${commentId}`).remove();
+        }
+        if (this.galleryEngagement[postId]?.comments?.[commentId]) {
+          delete this.galleryEngagement[postId].comments[commentId];
+        }
+        if (this._localEngagementFallback[postId]?.comments?.[commentId]) {
+          delete this._localEngagementFallback[postId].comments[commentId];
+          this._saveLocalEngagementFallback();
+        }
+        if (this.commentAudit[commentId]) {
+          delete this.commentAudit[commentId];
+        }
+
+        const bp = this.get();
+        const post = (bp.galleryData?.posts || []).find(p => p.id === postId);
+        if (post && Array.isArray(post.comments)) {
+          const prevLen = post.comments.length;
+          post.comments = post.comments.filter(c => c.id !== commentId);
+          if (post.comments.length !== prevLen) {
+            this.save(bp, false);
+          }
+        }
+        this.refreshGalleryEngagementDom(postId);
+        App.showToast('Comment permanently removed.');
+        return true;
+      } catch (err) {
+        App.showToast('Failed to delete comment: ' + (err.message || 'Permission denied'));
+        return false;
+      }
+    },
+
+    async blockGalleryCommenter(uid, email = '', postId = null, commentId = null) {
+      if (!AuthService.isAuthenticated() || !uid) return false;
+      const currentAdmin = AuthService.getUser();
+      if (currentAdmin && currentAdmin.uid === uid) {
+        App.showToast('You cannot block the currently signed-in Admin account.');
+        return false;
+      }
+      try {
+        const blockRecord = {
+          uid,
+          email: email || '',
+          blockedAt: new Date().toISOString()
+        };
+        if (this.rtdb) {
+          await this.rtdb.ref(`blocked_commenters/${uid}`).set(blockRecord);
+        }
+        this.blockedCommenters[uid] = blockRecord;
+        if (postId && commentId) {
+          await this.deleteGalleryComment(postId, commentId);
+        }
+        App.showToast(`Blocked user ${email || uid} from posting future comments.`);
+        return true;
+      } catch (err) {
+        App.showToast('Failed to block user: ' + (err.message || 'Permission denied'));
+        return false;
+      }
+    },
+
+    async unblockGalleryCommenter(uid) {
+      if (!AuthService.isAuthenticated() || !uid) return false;
+      try {
+        if (this.rtdb) {
+          await this.rtdb.ref(`blocked_commenters/${uid}`).remove();
+        }
+        delete this.blockedCommenters[uid];
+        App.showToast('User unblocked.');
+        return true;
+      } catch (err) {
+        App.showToast('Failed to unblock user.');
+        return false;
+      }
+    },
+
+    async updateGallerySettings(partialSettings) {
+      if (!AuthService.isAuthenticated()) return false;
+      const next = {
+        commentsEnabled: partialSettings.commentsEnabled !== undefined
+          ? Boolean(partialSettings.commentsEnabled)
+          : (this.gallerySettings.commentsEnabled !== false),
+        requireApproval: partialSettings.requireApproval !== undefined
+          ? Boolean(partialSettings.requireApproval)
+          : Boolean(this.gallerySettings.requireApproval)
+      };
+      this.gallerySettings = next;
+      try {
+        if (this.rtdb) {
+          await this.rtdb.ref('gallery_settings').set(next);
+        }
+        App.showToast('Gallery comment moderation settings updated.');
+        return true;
+      } catch (err) {
+        App.showToast('Failed to update gallery settings: ' + (err.message || 'Permission denied'));
+        return false;
+      }
+    },
+
+    async syncCommentAuditFromCloud() {
+      if (!AuthService.isAuthenticated() || !this.rtdb) return;
+      try {
+        const snap = await this.rtdb.ref('comment_audit').once('value');
+        const val = snap.val();
+        if (val && isPlainObject(val)) {
+          this.commentAudit = stripUnsafeKeys(val);
+        }
+        const blockSnap = await this.rtdb.ref('blocked_commenters').once('value');
+        const blockVal = blockSnap.val();
+        if (blockVal && isPlainObject(blockVal)) {
+          this.blockedCommenters = stripUnsafeKeys(blockVal);
+        }
+      } catch (err) {
+        console.warn('[SiteStore] Admin comment_audit sync notice:', err && err.message ? err.message : err);
+      }
     },
 
     refreshGalleryEngagementDom(targetPostId = null) {
@@ -1166,20 +1407,35 @@
         if (postModal && postModal.classList.contains('open') && postModal.getAttribute('data-current-post-id') === post.id) {
           const modalLikesCount = document.getElementById('gallery-modal-likes-count');
           if (modalLikesCount) modalLikesCount.textContent = `${stats.likes} likes`;
+          if (typeof PublicRenderer !== 'undefined' && PublicRenderer.renderGalleryModalComments) {
+            PublicRenderer.renderGalleryModalComments(post);
+          }
         }
       });
     },
 
     async syncGalleryEngagementFromCloud() {
       try {
-        const res = await fetch(`${FIREBASE_CONFIG.databaseURL}/gallery_engagement.json`);
-        if (res.ok) {
-          const val = await res.json();
+        const [engRes, settingsRes] = await Promise.all([
+          fetch(`${FIREBASE_CONFIG.databaseURL}/gallery_engagement.json`),
+          fetch(`${FIREBASE_CONFIG.databaseURL}/gallery_settings.json`)
+        ]);
+        if (engRes.ok) {
+          const val = await engRes.json();
           if (val && isPlainObject(val)) {
             this.galleryEngagement = stripUnsafeKeys(val);
-            this.refreshGalleryEngagementDom();
           }
         }
+        if (settingsRes.ok) {
+          const sVal = await settingsRes.json();
+          if (sVal && isPlainObject(sVal)) {
+            this.gallerySettings = {
+              commentsEnabled: sVal.commentsEnabled !== false,
+              requireApproval: Boolean(sVal.requireApproval)
+            };
+          }
+        }
+        this.refreshGalleryEngagementDom();
       } catch (_) {}
     },
 
@@ -1287,10 +1543,28 @@
             const val = snapshot.val();
             if (val && isPlainObject(val)) {
               this.galleryEngagement = stripUnsafeKeys(val);
-              this.refreshGalleryEngagementDom();
+            } else {
+              this.galleryEngagement = {};
             }
+            this.refreshGalleryEngagementDom();
           }, (err) => {
             console.warn('[SiteStore] RTDB gallery_engagement listener notice:', err && err.message ? err.message : err);
+          });
+
+          // 4. Gallery Moderation Settings real-time listener
+          this.rtdb.ref('gallery_settings').on('value', (snapshot) => {
+            const val = snapshot.val();
+            if (val && isPlainObject(val)) {
+              this.gallerySettings = {
+                commentsEnabled: val.commentsEnabled !== false,
+                requireApproval: Boolean(val.requireApproval)
+              };
+            }
+            if (typeof App !== 'undefined' && App.onBlueprintUpdated && App.currentRoute === '/gallery') {
+              App.onBlueprintUpdated();
+            }
+          }, (err) => {
+            console.warn('[SiteStore] RTDB gallery_settings notice:', err && err.message ? err.message : err);
           });
         } catch (_) {}
       }
@@ -1544,13 +1818,14 @@
   };
 
   // ==========================================================================
-  // 4. ENTERPRISE AUTHENTICATION SERVICE (#/login)
+  // 4. ENTERPRISE AUTHENTICATION SERVICE (#/login & Commenter Google Auth)
   // Powered by Firebase Native Auth & Verified JWT Session Tokens
   // ==========================================================================
   const AuthService = {
     authInstance: null,
     currentUser: null,
     currentIdToken: null,
+    isVerifiedAdmin: false,
     isAuthReady: false,
     _authReadyResolvers: [],
 
@@ -1571,7 +1846,7 @@
           }
           this.authInstance = window.firebase.auth();
 
-          // Use session persistence so admin session expires on tab/browser close (safer on shared lab PCs)
+          // Use session persistence so sessions expire cleanly on browser close (safer on shared lab PCs)
           this.authInstance.setPersistence(window.firebase.auth.Auth.Persistence.SESSION).catch(() => {});
 
           // Real-time listener for authentication state changes
@@ -1583,8 +1858,18 @@
               } catch (_) {
                 this.currentIdToken = null;
               }
+              this.isVerifiedAdmin = await this.resolveAdminClaim(user);
+              if (this.isVerifiedAdmin && typeof SiteStore !== 'undefined' && SiteStore.syncCommentAuditFromCloud) {
+                SiteStore.syncCommentAuditFromCloud();
+              } else if (typeof SiteStore !== 'undefined' && SiteStore.rtdb) {
+                try {
+                  const blk = await SiteStore.rtdb.ref(`blocked_commenters/${user.uid}`).once('value');
+                  if (blk.exists()) SiteStore.blockedCommenters[user.uid] = blk.val();
+                } catch (_) {}
+              }
             } else {
               this.currentIdToken = null;
+              this.isVerifiedAdmin = false;
             }
 
             this.isAuthReady = true;
@@ -1592,7 +1877,7 @@
 
             // Notify application router and renderer
             if (typeof App !== 'undefined' && App.onAuthChanged) {
-              App.onAuthChanged(Boolean(user));
+              App.onAuthChanged(Boolean(user && this.isVerifiedAdmin));
             }
           });
         } catch (e) {
@@ -1604,6 +1889,27 @@
         this.isAuthReady = true;
         this._resolveAuthReady();
       }
+    },
+
+    async resolveAdminClaim(user) {
+      if (!user) return false;
+      try {
+        const tokenRes = await user.getIdTokenResult();
+        if (tokenRes && tokenRes.claims && tokenRes.claims.admin === true) {
+          return true;
+        }
+      } catch (_) {}
+
+      try {
+        if (typeof SiteStore !== 'undefined' && SiteStore.rtdb) {
+          const snap = await SiteStore.rtdb.ref(`admins/${user.uid}`).once('value');
+          if (snap.val() === true) {
+            return true;
+          }
+        }
+      } catch (_) {}
+
+      return false;
     },
 
     waitForAuthReady() {
@@ -1621,15 +1927,19 @@
     },
 
     isAuthenticated() {
-      return Boolean(this.currentUser);
+      return Boolean(this.currentUser && this.isVerifiedAdmin);
     },
 
-    getUser() {
+    getCommentUser() {
       return this.currentUser;
     },
 
+    getUser() {
+      return this.isAuthenticated() ? this.currentUser : null;
+    },
+
     getUserEmail() {
-      return this.currentUser ? this.currentUser.email : null;
+      return this.isAuthenticated() && this.currentUser ? this.currentUser.email : null;
     },
 
     async getIdToken(forceRefresh = false) {
@@ -1645,7 +1955,6 @@
 
     async login(email, password) {
       if (!this.authInstance) {
-        // Fallback initialization if auth was loaded dynamically
         if (typeof window !== 'undefined' && window.firebase && window.firebase.auth) {
           this.authInstance = window.firebase.auth();
         } else {
@@ -1653,9 +1962,46 @@
         }
       }
       const cred = await this.authInstance.signInWithEmailAndPassword(email.trim(), password);
+      const isAdmin = await this.resolveAdminClaim(cred.user);
+      if (!isAdmin) {
+        await this.authInstance.signOut();
+        this.currentUser = null;
+        this.currentIdToken = null;
+        this.isVerifiedAdmin = false;
+        throw new Error('Account signed in, but is not authorized as Admin. Add its UID under /admins in Firebase Realtime Database or assign the admin custom claim.');
+      }
       this.currentUser = cred.user;
       this.currentIdToken = await cred.user.getIdToken();
+      this.isVerifiedAdmin = true;
       return this.currentUser;
+    },
+
+    async loginWithGoogleForComment() {
+      if (!this.authInstance) {
+        if (typeof window !== 'undefined' && window.firebase && window.firebase.auth) {
+          this.authInstance = window.firebase.auth();
+        } else {
+          throw new Error('Firebase Authentication service is unavailable.');
+        }
+      }
+      const provider = new window.firebase.auth.GoogleAuthProvider();
+      provider.setCustomParameters({ prompt: 'select_account' });
+      const cred = await this.authInstance.signInWithPopup(provider);
+      this.currentUser = cred.user;
+      this.currentIdToken = await cred.user.getIdToken();
+      this.isVerifiedAdmin = await this.resolveAdminClaim(cred.user);
+      return cred.user;
+    },
+
+    async logoutCommentUser() {
+      if (this.authInstance) {
+        try {
+          await this.authInstance.signOut();
+        } catch (_) {}
+      }
+      this.currentUser = null;
+      this.currentIdToken = null;
+      this.isVerifiedAdmin = false;
     },
 
     async logout() {
@@ -1666,10 +2012,14 @@
       }
       this.currentUser = null;
       this.currentIdToken = null;
-      if (typeof SiteStore !== 'undefined' && SiteStore.syncFromCloud) {
-        try {
-          await SiteStore.syncFromCloud();
-        } catch (_) {}
+      this.isVerifiedAdmin = false;
+      if (typeof SiteStore !== 'undefined') {
+        SiteStore.commentAudit = {};
+        if (SiteStore.syncFromCloud) {
+          try {
+            await SiteStore.syncFromCloud();
+          } catch (_) {}
+        }
       }
     }
   };
@@ -2248,8 +2598,41 @@
                 </div>
               </form>
 
+              <!-- Comment Safety & Moderation Settings -->
+              <div class="gallery-moderation-bar" id="gallery-moderation-settings-bar">
+                <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem;">
+                  <strong style="font-size: 0.92rem; color: #111827;">🛡️ Comment Safety &amp; Identity Protection</strong>
+                  <span style="font-size: 0.76rem; color: #4B5563;">Google Sign-In Verified + Automatic Vulgarity &amp; Spam Filter Active</span>
+                </div>
+                <div class="gallery-moderation-toggles">
+                  <label class="gallery-toggle-label">
+                    <input type="checkbox" id="gallery-toggle-comments-enabled" ${SiteStore.gallerySettings.commentsEnabled !== false ? 'checked' : ''} />
+                    <span>Allow Verified Public Comments</span>
+                  </label>
+                  <label class="gallery-toggle-label">
+                    <input type="checkbox" id="gallery-toggle-require-approval" ${SiteStore.gallerySettings.requireApproval ? 'checked' : ''} />
+                    <span>Require Admin Approval Before Publishing</span>
+                  </label>
+                </div>
+                ${(() => {
+                  const blockedList = Object.entries(SiteStore.blockedCommenters || {}).filter(([, val]) => Boolean(val));
+                  if (!blockedList.length) return '';
+                  return `
+                    <div style="font-size: 0.78rem; color: #7C2D12; display: flex; align-items: center; flex-wrap: wrap; gap: 0.45rem; padding-top: 0.35rem; border-top: 1px solid #E5E7EB;">
+                      <strong>Blocked Users (${blockedList.length}):</strong>
+                      ${blockedList.map(([uid, info]) => `
+                        <span style="display: inline-flex; align-items: center; gap: 0.3rem; background: #FFF7ED; border: 1px solid #FED7AA; padding: 0.15rem 0.45rem; border-radius: 4px;">
+                          ${this.escapeHtml((info && info.email) || uid)}
+                          <button type="button" class="gallery-unblock-user-btn" data-uid="${this.escapeHtml(uid)}" style="background: none; border: none; color: #9A3412; font-weight: 700; cursor: pointer; text-decoration: underline;">Unblock</button>
+                        </span>
+                      `).join('')}
+                    </div>
+                  `;
+                })()}
+              </div>
+
               <!-- Gallery Moderation Roster -->
-              <div style="margin-top: 2.5rem; border-top: 1px solid #E5E7EB; padding-top: 2rem;">
+              <div style="margin-top: 2rem; border-top: 1px solid #E5E7EB; padding-top: 1.75rem;">
                 <h4 style="font-size: 1.1rem; font-weight: 700; color: #111827; margin-bottom: 1rem;">
                   Active Posts &amp; Comment Moderation (<span id="gallery-admin-count">${posts.length}</span>)
                 </h4>
@@ -2322,7 +2705,10 @@
               ` : ''}
             </td>
             <td style="text-align: center; font-weight: 700; color: #111827;">${stats.likes}</td>
-            <td style="text-align: center; font-weight: 700; color: #111827;">${stats.comments.length}</td>
+            <td style="text-align: center; font-weight: 700; color: #111827;">
+              ${stats.comments.length}
+              ${stats.pendingCount > 0 ? `<div class="gallery-pending-pill" style="margin-top: 2px;">${stats.pendingCount} pending</div>` : ''}
+            </td>
             <td style="text-align: right;">
               <div style="display: inline-flex; gap: 0.5rem;">
                 <button type="button" class="btn-roster-action gallery-admin-view-btn" data-post-id="${safePostId}" title="Preview / Moderate Comments" style="color: #2563EB;">
@@ -2536,11 +2922,30 @@
                 </div>
 
                 <!-- Inline Quick Comment Form -->
-                <form class="gallery-inline-comment-form feed-quick-comment-form" data-post-id="${safePostId}">
-                  <input type="text" class="gallery-inline-comment-input feed-quick-name" placeholder="Your Name" required maxlength="40" style="max-width: 110px;" />
-                  <input type="text" class="gallery-inline-comment-input feed-quick-text" placeholder="Add a comment..." required maxlength="240" />
-                  <button type="submit" class="gallery-inline-comment-btn">Post</button>
-                </form>
+                ${(() => {
+                  const isAdmin = AuthService.isAuthenticated();
+                  const commentUser = AuthService.getCommentUser();
+                  const commentsOff = !isAdmin && SiteStore.gallerySettings && SiteStore.gallerySettings.commentsEnabled === false;
+                  if (commentsOff) {
+                    return `<div style="padding: 0.6rem 0.9rem; font-size: 0.78rem; color: #6B7280; border-top: 1px solid #F3F4F6;">Comments are disabled by Chapter Admin.</div>`;
+                  }
+                  if (!commentUser) {
+                    return `
+                      <div class="gallery-inline-comment-form" style="justify-content: space-between; gap: 0.5rem;">
+                        <span style="font-size: 0.78rem; color: #6B7280;">Sign in with Google to comment</span>
+                        <button type="button" class="gallery-google-btn feed-google-signin-btn">Sign in with Google</button>
+                      </div>
+                    `;
+                  }
+                  const displayName = commentUser.displayName || (commentUser.email ? commentUser.email.split('@')[0] : 'Verified');
+                  return `
+                    <form class="gallery-inline-comment-form feed-quick-comment-form" data-post-id="${safePostId}">
+                      <span class="gallery-verified-chip" title="${this.escapeHtml(commentUser.email || '')}">✓ ${this.escapeHtml(displayName.slice(0, 18))}</span>
+                      <input type="text" class="gallery-inline-comment-input feed-quick-text" placeholder="Add a respectful comment..." required maxlength="240" />
+                      <button type="submit" class="gallery-inline-comment-btn">Post</button>
+                    </form>
+                  `;
+                })()}
               </article>
             `;
           }).join('')}
@@ -2672,11 +3077,147 @@
       const modalLikesCount = document.getElementById('gallery-modal-likes-count');
       const modalShareBtn = document.getElementById('gallery-modal-share-btn');
       const modalCommentForm = document.getElementById('gallery-modal-comment-form');
-      const modalNameInput = document.getElementById('gallery-modal-name-input');
       const modalTextInput = document.getElementById('gallery-modal-text-input');
       const modalHeartBurst = document.getElementById('gallery-modal-heart-burst');
       const modalImgCol = document.getElementById('gallery-modal-img-col');
       const modalFocusCommentBtn = document.getElementById('gallery-modal-focus-comment-btn');
+
+      // Attach reusable comment/auth rendering helpers on PublicRenderer
+      PublicRenderer.syncGalleryModalAuthUi = () => {
+        const authBar = document.getElementById('gallery-modal-auth-bar');
+        const noticeEl = document.getElementById('gallery-modal-comment-notice');
+        const formEl = document.getElementById('gallery-modal-comment-form');
+        const inputEl = document.getElementById('gallery-modal-text-input');
+        const isAdmin = AuthService.isAuthenticated();
+        const commentUser = AuthService.getCommentUser();
+        const commentsOff = !isAdmin && SiteStore.gallerySettings && SiteStore.gallerySettings.commentsEnabled === false;
+        const isBlocked = !isAdmin && SiteStore.isCurrentUserBlockedToComment();
+
+        if (noticeEl) {
+          if (commentsOff) {
+            noticeEl.textContent = 'Comments have been temporarily disabled by Chapter Admin.';
+            noticeEl.classList.remove('hidden');
+          } else if (isBlocked) {
+            noticeEl.textContent = 'Your commenting privileges have been restricted by Chapter Admin.';
+            noticeEl.classList.remove('hidden');
+          } else {
+            noticeEl.classList.add('hidden');
+          }
+        }
+
+        if (formEl) {
+          const allowForm = !commentsOff && !isBlocked && Boolean(commentUser);
+          formEl.style.display = allowForm ? 'flex' : 'none';
+          if (inputEl && allowForm) {
+            const needApproval = !isAdmin && SiteStore.gallerySettings && SiteStore.gallerySettings.requireApproval;
+            inputEl.placeholder = needApproval
+              ? 'Write a comment (reviewed by Admin before publishing)...'
+              : 'Add a respectful comment...';
+          }
+        }
+
+        if (authBar) {
+          authBar.innerHTML = '';
+          if (commentsOff) {
+            authBar.style.display = 'none';
+          } else {
+            authBar.style.display = 'flex';
+            if (commentUser) {
+              const nameText = commentUser.displayName || (commentUser.email ? commentUser.email.split('@')[0] : 'Verified User');
+              const chip = document.createElement('span');
+              chip.className = 'gallery-verified-chip';
+              chip.textContent = `✓ ${nameText}`;
+              if (commentUser.email) chip.title = commentUser.email;
+              authBar.appendChild(chip);
+
+              if (!isAdmin) {
+                const signOutBtn = document.createElement('button');
+                signOutBtn.type = 'button';
+                signOutBtn.className = 'gallery-signout-link';
+                signOutBtn.id = 'gallery-modal-google-signout-btn';
+                signOutBtn.textContent = 'Sign Out';
+                authBar.appendChild(signOutBtn);
+              }
+            } else {
+              const hint = document.createElement('span');
+              hint.className = 'gallery-auth-hint';
+              hint.textContent = 'Sign in with Google to comment';
+              const signInBtn = document.createElement('button');
+              signInBtn.type = 'button';
+              signInBtn.className = 'gallery-google-btn';
+              signInBtn.id = 'gallery-modal-google-signin-btn';
+              signInBtn.textContent = 'Sign in with Google';
+              authBar.appendChild(hint);
+              authBar.appendChild(signInBtn);
+            }
+          }
+        }
+      };
+
+      PublicRenderer.renderGalleryModalComments = (post) => {
+        if (!modalCommentsList || !post) return;
+        const stats = SiteStore.getGalleryPostStats(post);
+        const isAdmin = AuthService.isAuthenticated();
+        const adminUser = AuthService.getUser();
+
+        let commentsHtml = `
+          <!-- Admin Caption & Tags at Top -->
+          <div class="gallery-comment-row" style="border-bottom: 1px solid #F3F4F6; padding-bottom: 0.85rem;">
+            <div class="gallery-comment-avatar">IS</div>
+            <div class="gallery-comment-content">
+              <span class="gallery-comment-author">ishmt_tkmce</span>
+              <span class="gallery-comment-text">${PublicRenderer.escapeHtml(post.caption || post.title || '')}</span>
+              ${post.hashtags && post.hashtags.length ? `
+                <div style="margin-top: 0.35rem;">
+                  ${post.hashtags.map(t => `<span class="gallery-hashtag">${PublicRenderer.escapeHtml(t)}</span>`).join(' ')}
+                </div>
+              ` : ''}
+              <div class="gallery-comment-time">${PublicRenderer.escapeHtml(post.date || 'Chapter Archive')}</div>
+            </div>
+          </div>
+        `;
+
+        if (stats.comments && stats.comments.length) {
+          commentsHtml += stats.comments.map(c => {
+            const safeCid = PublicRenderer.escapeHtml(c.id);
+            const safePid = PublicRenderer.escapeHtml(post.id);
+            const identity = isAdmin ? SiteStore.getCommentIdentityMeta(c) : null;
+            const identityLabel = identity ? (identity.email || (identity.uid ? `UID: ${identity.uid.slice(0, 10)}...` : '')) : '';
+            const isPending = c.status === 'pending';
+            const canBlock = isAdmin && c.uid && (!adminUser || c.uid !== adminUser.uid);
+            return `
+              <div class="gallery-comment-row" data-comment-id="${safeCid}">
+                <div class="gallery-comment-avatar" style="background: #4B5563;">
+                  ${PublicRenderer.escapeHtml((c.name || 'U').charAt(0).toUpperCase())}
+                </div>
+                <div class="gallery-comment-content">
+                  <span class="gallery-comment-author">${PublicRenderer.escapeHtml(c.name)}</span>
+                  ${c.uid ? `<span title="Verified Google Account" style="color: #059669; font-size: 0.72rem; margin-right: 0.3rem;">✓</span>` : ''}
+                  ${isPending ? `<span class="gallery-pending-pill">Pending Approval</span>` : ''}
+                  <span class="gallery-comment-text">${PublicRenderer.escapeHtml(c.text)}</span>
+                  <div class="gallery-comment-time">${PublicRenderer.escapeHtml(c.timestamp || 'Recently')}</div>
+                  ${isAdmin ? `
+                    <div class="gallery-comment-admin-meta">
+                      ${identityLabel ? `<span class="gallery-comment-identity-tag" title="${PublicRenderer.escapeHtml(identity.uid || '')}">📧 ${PublicRenderer.escapeHtml(identityLabel)}</span>` : ''}
+                      ${isPending ? `<button type="button" class="gallery-comment-mod-btn approve gallery-comment-approve-btn" data-post-id="${safePid}" data-comment-id="${safeCid}">✓ Approve</button>` : ''}
+                      <button type="button" class="gallery-comment-mod-btn delete gallery-comment-del-btn" data-post-id="${safePid}" data-comment-id="${safeCid}">🗑 Delete</button>
+                      ${canBlock ? `<button type="button" class="gallery-comment-mod-btn block gallery-comment-block-btn" data-post-id="${safePid}" data-comment-id="${safeCid}" data-uid="${PublicRenderer.escapeHtml(c.uid)}" data-email="${PublicRenderer.escapeHtml((identity && identity.email) || '')}">🚫 Block User</button>` : ''}
+                    </div>
+                  ` : ''}
+                </div>
+              </div>
+            `;
+          }).join('');
+        } else {
+          commentsHtml += `
+            <div id="gallery-no-comments-msg" style="text-align: center; color: #9CA3AF; font-size: 0.85rem; padding: 2rem 0;">
+              No comments yet. Be the first to share your thoughts!
+            </div>
+          `;
+        }
+
+        modalCommentsList.innerHTML = commentsHtml;
+      };
 
       // Shared modal carousel state stored on postModal so single bound listener never goes stale
       if (postModal && !postModal._galleryState) {
@@ -2787,48 +3328,9 @@
         if (modalTagBadge) modalTagBadge.textContent = post.eventTag || 'Chapter Activity';
         if (modalDate) modalDate.textContent = post.date || '';
 
-        if (modalCommentsList) {
-          let commentsHtml = `
-            <!-- Admin Caption & Tags at Top -->
-            <div class="gallery-comment-row" style="border-bottom: 1px solid #F3F4F6; padding-bottom: 0.85rem;">
-              <div class="gallery-comment-avatar">IS</div>
-              <div class="gallery-comment-content">
-                <span class="gallery-comment-author">ishmt_tkmce</span>
-                <span class="gallery-comment-text">${PublicRenderer.escapeHtml(post.caption || post.title || '')}</span>
-                ${post.hashtags && post.hashtags.length ? `
-                  <div style="margin-top: 0.35rem;">
-                    ${post.hashtags.map(t => `<span class="gallery-hashtag">${PublicRenderer.escapeHtml(t)}</span>`).join(' ')}
-                  </div>
-                ` : ''}
-                <div class="gallery-comment-time">${PublicRenderer.escapeHtml(post.date || 'Chapter Archive')}</div>
-              </div>
-            </div>
-          `;
-
-          if (stats.comments && stats.comments.length) {
-            commentsHtml += stats.comments.map(c => `
-              <div class="gallery-comment-row" data-comment-id="${PublicRenderer.escapeHtml(c.id)}">
-                <div class="gallery-comment-avatar" style="background: #4B5563;">
-                  ${PublicRenderer.escapeHtml((c.name || 'U').charAt(0).toUpperCase())}
-                </div>
-                <div class="gallery-comment-content">
-                  <span class="gallery-comment-author">${PublicRenderer.escapeHtml(c.name)}</span>
-                  <span class="gallery-comment-text">${PublicRenderer.escapeHtml(c.text)}</span>
-                  <div class="gallery-comment-time">${PublicRenderer.escapeHtml(c.timestamp || 'Recently')}</div>
-                </div>
-              </div>
-            `).join('');
-          } else {
-            commentsHtml += `
-              <div id="gallery-no-comments-msg" style="text-align: center; color: #9CA3AF; font-size: 0.85rem; padding: 2rem 0;">
-                No comments yet. Be the first to share your thoughts!
-              </div>
-            `;
-          }
-
-          modalCommentsList.innerHTML = commentsHtml;
-          modalCommentsList.scrollTop = 0;
-        }
+        PublicRenderer.renderGalleryModalComments(post);
+        if (modalCommentsList) modalCommentsList.scrollTop = 0;
+        PublicRenderer.syncGalleryModalAuthUi();
 
         updateModalLikeState(stats);
 
@@ -2930,46 +3432,69 @@
         }
       };
 
-      const addCommentToPost = (postId, name, text) => {
-        const newComment = SiteStore.postGalleryComment(postId, name, text);
-        if (!newComment) return;
+      const triggerGoogleCommentSignIn = async () => {
+        try {
+          await AuthService.loginWithGoogleForComment();
+          PublicRenderer.syncGalleryModalAuthUi();
+          renderPosts();
+          const curPostId = postModal && postModal.getAttribute('data-current-post-id');
+          if (curPostId && postModal.classList.contains('open')) {
+            const bp = SiteStore.get();
+            const post = (bp.galleryData && bp.galleryData.posts || []).find(p => p.id === curPostId);
+            if (post) PublicRenderer.renderGalleryModalComments(post);
+          }
+          App.showToast('Signed in with Google! You can now comment respectfully.');
+        } catch (err) {
+          if (err && (err.code === 'auth/popup-closed-by-user' || err.code === 'auth/cancelled-popup-request')) {
+            return;
+          }
+          let msg = 'Google sign-in failed.';
+          if (err && err.code === 'auth/operation-not-allowed') {
+            msg = 'Enable Google Sign-In in Firebase Console → Authentication → Sign-in method.';
+          } else if (err && err.code === 'auth/unauthorized-domain') {
+            msg = 'Add this website domain under Firebase Authentication → Settings → Authorized domains.';
+          } else if (err && err.code === 'auth/popup-blocked') {
+            msg = 'Popup blocked by browser. Please allow popups for this site and try again.';
+          } else if (err && err.message) {
+            msg = err.message;
+          }
+          App.showToast(msg);
+        }
+      };
+
+      const addCommentToPost = async (postId, text) => {
+        const res = await SiteStore.postGalleryComment(postId, text);
+        if (!res || !res.ok) {
+          if (res && res.reason) App.showToast('⚠️ ' + res.reason);
+          if (res && res.requireAuth) {
+            await triggerGoogleCommentSignIn();
+          }
+          return false;
+        }
 
         const bp = SiteStore.get();
         const post = (bp.galleryData && bp.galleryData.posts || []).find(p => p.id === postId);
-        const stats = post ? SiteStore.getGalleryPostStats(post) : { comments: [newComment] };
+        const stats = post ? SiteStore.getGalleryPostStats(post) : { comments: [res.comment] };
 
-        if (postModal && postModal.getAttribute('data-current-post-id') === postId && modalCommentsList) {
-          const noMsg = modalCommentsList.querySelector('#gallery-no-comments-msg');
-          if (noMsg) noMsg.remove();
-
-          const commentEl = document.createElement('div');
-          commentEl.className = 'gallery-comment-row';
-          commentEl.setAttribute('data-comment-id', newComment.id);
-          commentEl.innerHTML = `
-            <div class="gallery-comment-avatar" style="background: #4B5563;">
-              ${PublicRenderer.escapeHtml((newComment.name || 'U').charAt(0).toUpperCase())}
-            </div>
-            <div class="gallery-comment-content">
-              <span class="gallery-comment-author">${PublicRenderer.escapeHtml(newComment.name)}</span>
-              <span class="gallery-comment-text">${PublicRenderer.escapeHtml(newComment.text)}</span>
-              <div class="gallery-comment-time">Just now</div>
-            </div>
-          `;
-          modalCommentsList.appendChild(commentEl);
-          modalCommentsList.scrollTop = modalCommentsList.scrollHeight;
+        if (postModal && postModal.getAttribute('data-current-post-id') === postId && post) {
+          PublicRenderer.renderGalleryModalComments(post);
+          if (modalCommentsList) modalCommentsList.scrollTop = modalCommentsList.scrollHeight;
         }
 
         const gridCommentVal = document.getElementById(`grid-comment-val-${postId}`);
         if (gridCommentVal) gridCommentVal.textContent = stats.comments.length;
 
-        const activeGallerySec = document.getElementById('academic-gallery-section');
-        if (activeGallerySec) {
-          const feedCard = activeGallerySec.querySelector(`.gallery-feed-card[data-post-id="${postId}"]`);
-          if (feedCard) {
-            const viewBtn = feedCard.querySelector('.gallery-view-comments-btn');
-            if (viewBtn) viewBtn.textContent = `View all ${stats.comments.length} comments`;
-          }
+        const tbody = gallerySec.querySelector('#gallery-moderation-tbody');
+        if (tbody) {
+          tbody.innerHTML = PublicRenderer.generateGalleryModerationRowsHtml((bp.galleryData && bp.galleryData.posts) || []);
         }
+
+        if (currentView === 'feed') {
+          renderPosts();
+        }
+
+        App.showToast(res.pending ? '⏳ Comment submitted for Admin approval.' : '✅ Comment posted!');
+        return true;
       };
 
       // Helper: Filter Posts
@@ -3029,6 +3554,13 @@
         postsContainer.dataset.bound = 'true';
 
         postsContainer.addEventListener('click', (e) => {
+          const googleBtn = e.target.closest('.feed-google-signin-btn');
+          if (googleBtn) {
+            e.stopPropagation();
+            triggerGoogleCommentSignIn();
+            return;
+          }
+
           const prevBtn = e.target.closest('.feed-arrow-prev');
           if (prevBtn) {
             e.stopPropagation();
@@ -3104,20 +3636,17 @@
           wrap._lastTap = currentTime;
         });
 
-        postsContainer.addEventListener('submit', (e) => {
+        postsContainer.addEventListener('submit', async (e) => {
           const form = e.target.closest('.feed-quick-comment-form');
           if (!form) return;
           e.preventDefault();
           const postId = form.getAttribute('data-post-id');
-          const nameInput = form.querySelector('.feed-quick-name');
           const textInput = form.querySelector('.feed-quick-text');
-          const name = (nameInput && nameInput.value.trim()) || 'Visitor';
           const text = (textInput && textInput.value.trim()) || '';
 
           if (!text) return;
-          addCommentToPost(postId, name, text);
-          form.reset();
-          App.showToast('Comment posted!');
+          const ok = await addCommentToPost(postId, text);
+          if (ok) form.reset();
         });
       }
 
@@ -3301,17 +3830,57 @@
           });
         }
 
+        const modalAuthBar = document.getElementById('gallery-modal-auth-bar');
+        if (modalAuthBar) {
+          modalAuthBar.addEventListener('click', async (e) => {
+            if (e.target.closest('#gallery-modal-google-signin-btn')) {
+              await triggerGoogleCommentSignIn();
+            } else if (e.target.closest('#gallery-modal-google-signout-btn')) {
+              await AuthService.logoutCommentUser();
+              PublicRenderer.syncGalleryModalAuthUi();
+              renderPosts();
+              App.showToast('Signed out from commenter session.');
+            }
+          });
+        }
+
+        if (modalCommentsList) {
+          modalCommentsList.addEventListener('click', async (e) => {
+            if (!AuthService.isAuthenticated()) return;
+            const approveBtn = e.target.closest('.gallery-comment-approve-btn');
+            if (approveBtn) {
+              const pid = approveBtn.getAttribute('data-post-id');
+              const cid = approveBtn.getAttribute('data-comment-id');
+              await SiteStore.approveGalleryComment(pid, cid);
+              return;
+            }
+            const delBtn = e.target.closest('.gallery-comment-del-btn');
+            if (delBtn) {
+              const pid = delBtn.getAttribute('data-post-id');
+              const cid = delBtn.getAttribute('data-comment-id');
+              await SiteStore.deleteGalleryComment(pid, cid);
+              return;
+            }
+            const blockBtn = e.target.closest('.gallery-comment-block-btn');
+            if (blockBtn) {
+              const pid = blockBtn.getAttribute('data-post-id');
+              const cid = blockBtn.getAttribute('data-comment-id');
+              const uid = blockBtn.getAttribute('data-uid');
+              const email = blockBtn.getAttribute('data-email') || '';
+              await SiteStore.blockGalleryCommenter(uid, email, pid, cid);
+            }
+          });
+        }
+
         if (modalCommentForm) {
-          modalCommentForm.addEventListener('submit', (e) => {
+          modalCommentForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             const postId = postModal.getAttribute('data-current-post-id');
-            const name = (modalNameInput && modalNameInput.value.trim()) || 'Visitor';
             const text = (modalTextInput && modalTextInput.value.trim()) || '';
 
             if (!text || !postId) return;
-            addCommentToPost(postId, name, text);
-            if (modalTextInput) modalTextInput.value = '';
-            App.showToast('Comment posted!');
+            const ok = await addCommentToPost(postId, text);
+            if (ok && modalTextInput) modalTextInput.value = '';
           });
         }
 
@@ -3557,9 +4126,36 @@
           });
         }
 
-        // Moderation Table Delegated Actions (Moderate / Delete)
-        adminPanel.addEventListener('click', (e) => {
+        // Gallery Comment Safety & Moderation Toggles
+        const toggleCommentsEnabled = adminPanel.querySelector('#gallery-toggle-comments-enabled');
+        const toggleRequireApproval = adminPanel.querySelector('#gallery-toggle-require-approval');
+        if (toggleCommentsEnabled) {
+          toggleCommentsEnabled.addEventListener('change', async () => {
+            if (!AuthService.isAuthenticated()) return;
+            await SiteStore.updateGallerySettings({ commentsEnabled: toggleCommentsEnabled.checked });
+            PublicRenderer.syncGalleryModalAuthUi && PublicRenderer.syncGalleryModalAuthUi();
+            renderPosts();
+          });
+        }
+        if (toggleRequireApproval) {
+          toggleRequireApproval.addEventListener('change', async () => {
+            if (!AuthService.isAuthenticated()) return;
+            await SiteStore.updateGallerySettings({ requireApproval: toggleRequireApproval.checked });
+            PublicRenderer.syncGalleryModalAuthUi && PublicRenderer.syncGalleryModalAuthUi();
+          });
+        }
+
+        // Moderation Table Delegated Actions (Moderate / Delete / Unblock User)
+        adminPanel.addEventListener('click', async (e) => {
           if (!AuthService.isAuthenticated()) return;
+          const unblockBtn = e.target.closest('.gallery-unblock-user-btn');
+          if (unblockBtn) {
+            const uid = unblockBtn.getAttribute('data-uid');
+            if (uid && await SiteStore.unblockGalleryCommenter(uid)) {
+              PublicRenderer.render(App.currentRoute);
+            }
+            return;
+          }
           const viewBtn = e.target.closest('.gallery-admin-view-btn');
           const delBtn = e.target.closest('.gallery-admin-del-btn');
 
@@ -8331,6 +8927,8 @@
               displayErr = 'This administrator account has been disabled by security policy.';
             } else if (err.code === 'auth/network-request-failed') {
               displayErr = 'Network connectivity error. Please check your internet connection.';
+            } else if (err && err.message) {
+              displayErr = err.message;
             }
 
             if (errorMsg) {
@@ -8347,13 +8945,16 @@
       }
     },
 
-    onAuthChanged(isLoggedIn) {
-      if (this.currentRoute === '/admin' && !isLoggedIn) {
+    onAuthChanged(isAdminLoggedIn) {
+      if (this.currentRoute === '/admin' && !isAdminLoggedIn) {
         window.location.hash = '#/login';
-      } else if (this.currentRoute === '/login' && isLoggedIn) {
+      } else if (this.currentRoute === '/login' && isAdminLoggedIn) {
         window.location.hash = '#/admin';
       } else if (this.currentRoute !== '/login' && this.currentRoute !== '/admin') {
         PublicRenderer.render(this.currentRoute);
+        if (PublicRenderer.syncGalleryModalAuthUi) {
+          PublicRenderer.syncGalleryModalAuthUi();
+        }
       }
     },
 

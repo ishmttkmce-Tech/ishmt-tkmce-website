@@ -722,10 +722,14 @@
         </div>
 
         <div class="gallery-modal-input-area">
+          <div id="gallery-modal-auth-bar" class="gallery-auth-bar">
+            <span class="gallery-auth-hint">Sign in with Google to comment</span>
+            <button type="button" id="gallery-modal-google-signin-btn" class="gallery-google-btn">Sign in with Google</button>
+          </div>
+          <div id="gallery-modal-comment-notice" class="gallery-comment-notice hidden"></div>
           <form id="gallery-modal-comment-form" class="gallery-modal-comment-form">
-            <input type="text" id="gallery-modal-name-input" class="gallery-modal-name-input" placeholder="Your Name" required maxlength="40" />
             <div class="gallery-modal-input-row">
-              <input type="text" id="gallery-modal-text-input" class="gallery-modal-text-input" placeholder="Add a comment..." required maxlength="240" />
+              <input type="text" id="gallery-modal-text-input" class="gallery-modal-text-input" placeholder="Add a respectful comment..." required maxlength="240" />
               <button type="submit" class="gallery-modal-post-btn" id="gallery-modal-post-btn">Post</button>
             </div>
           </form>
@@ -805,6 +809,6 @@
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js" integrity="sha384-Ke0FJhH7LyRqDxZ0wt+/OXV38yfQVu7g9VPEEGjYmB4RVOY/ta04uecRhsMwT7V3" crossorigin="anonymous"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js" integrity="sha384-g5H2aNdtgRBYOBLsuOAuHvUXWnw4bswmU+tYjmGc1G3JfKxl79uWwV4sQarJsLwu" crossorigin="anonymous"></script>
 
-  <script src="main.js?v=20261202_security_hardening"></script>
+  <script src="main.js?v=20261202_comment_moderation"></script>
 </body>
 </html>

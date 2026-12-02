@@ -33,6 +33,23 @@ Paste or deploy the rules from `database.rules.json` into **Firebase Console > R
         ".write": false
       }
     },
+    "gallery_settings": {
+      ".read": true,
+      ".write": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)"
+    },
+    "blocked_commenters": {
+      ".read": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
+      "$uid": {
+        ".read": "auth != null && (auth.uid === $uid || (auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)))",
+        ".write": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)"
+      }
+    },
+    "comment_audit": {
+      ".read": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
+      "$commentId": {
+        ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && newData.exists() && auth != null && auth.token.email_verified === true && root.child('gallery_settings').child('commentsEnabled').val() !== false && !root.child('blocked_commenters').child(auth.uid).exists() && newData.child('uid').val() === auth.uid && newData.child('email').val() === auth.token.email)"
+      }
+    },
     "gallery_engagement": {
       ".read": true,
       "$postId": {
@@ -42,11 +59,7 @@ Paste or deploy the rules from `database.rules.json` into **Firebase Console > R
         },
         "comments": {
           "$commentId": {
-            ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && newData.exists())",
-            ".validate": "newData.hasChildren(['id', 'name', 'text', 'timestamp']) && newData.child('id').isString() && newData.child('id').val().length > 0 && newData.child('id').val().length <= 100 && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 40 && newData.child('text').isString() && newData.child('text').val().length >= 1 && newData.child('text').val().length <= 240 && newData.child('timestamp').isString() && newData.child('timestamp').val().length > 0 && newData.child('timestamp').val().length <= 64",
-            "$other": {
-              ".validate": false
-            }
+            ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && newData.exists() && auth != null && auth.token.email_verified === true && root.child('gallery_settings').child('commentsEnabled').val() !== false && !root.child('blocked_commenters').child(auth.uid).exists() && root.child('comment_audit').child($commentId).child('uid').val() === auth.uid && newData.child('uid').val() === auth.uid && (root.child('gallery_settings').child('requireApproval').val() !== true || newData.child('status').val() === 'pending'))"
           }
         }
       }
@@ -54,11 +67,15 @@ Paste or deploy the rules from `database.rules.json` into **Firebase Console > R
   }
 }
 ```
+> See [`database.rules.json`](database.rules.json) for the complete `.validate` schema rules.
 
 - **Public Blueprint Read (`.read: true` on `ishmt_master_blueprint`)**: Any visitor on phone, tablet, or PC can read the published site data, events, and gallery.
 - **Strict Admin Blueprint Write**: Only authenticated administrators with a verified email (`auth.token.email_verified === true`) AND either the Firebase custom claim `admin: true` or an entry in `/admins/<uid>: true` can write `ishmt_master_blueprint`, capped at 5 MB string payload.
 - **Locked Admin Allowlist (`/admins/$uid`)**: Users may read only their own entry; client writes are completely blocked (managed only via Firebase Console or Admin SDK).
-- **Public Gallery Engagement (`gallery_engagement`)**: Visitors can read engagement counts/comments, increment/decrement post `likes` by 1 (non-negative), and append validated comments (`name` 1–40 chars, `text` 1–240 chars); only verified admins can edit or delete existing comments.
+- **Verified Gallery Comments (`gallery_engagement`, `comment_audit`, `blocked_commenters`, `gallery_settings`)**:
+  - Public visitors must sign in with a verified Google account to post a comment (`uid` + `email` bound to `auth.uid` / `auth.token.email`).
+  - Commenter email addresses are stored in `comment_audit` (readable **only** by verified Admins, never public).
+  - External URLs, profanity/vulgarity, and repeat-offender blocked UIDs (`blocked_commenters`) are rejected. Admins can approve pending comments, delete comments, block/unblock users, and toggle comments or pre-moderation in the Gallery Admin panel.
 
 ---
 
@@ -86,7 +103,7 @@ service cloud.firestore {
 ## 3. How to Create & Authorize an Admin User in Firebase
 1. Open the [Firebase Console](https://console.firebase.google.com/).
 2. Select your project: **`ishmt-tkmce`**.
-3. In **Authentication > Sign-in method**, ensure **Email/Password** is enabled and public self-registration is disabled.
+3. In **Authentication > Sign-in method**, ensure **Email/Password** (for Admins) and **Google** (for verified public gallery commenters) are enabled, and confirm `ishmt-tkmce-website.vercel.app` is listed under **Authentication > Settings > Authorized domains**.
 4. In **Authentication > Users**, click **Add user** and enter the Administrator Email (e.g. `ishmt@tkmce.ac.in`) and a strong, unique Master Password, ensuring the email is marked **verified**.
 5. Authorize the user for admin access in **both** layers:
    - **Backend API (`/api/site-data`)**: Set the `admin: true` custom claim on the Firebase user OR add their email to the `ADMIN_ALLOWED_EMAILS` environment variable in Vercel (comma-separated, case-insensitive).
