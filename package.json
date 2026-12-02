@@ -3,10 +3,16 @@
   "version": "1.0.0",
   "description": "Official Web Application & Visual Admin CMS for Indian Society for Heat and Mass Transfer (ISHMT) RCT Students Chapter - TKMCE",
   "main": "main.js",
+  "engines": {
+    "node": "20.x"
+  },
   "scripts": {
     "build": "node verify-build.js",
     "test": "node verify-build.js",
     "start": "npx serve ."
+  },
+  "dependencies": {
+    "nodemailer": "^6.9.16"
   },
   "keywords": [
     "ishmt",

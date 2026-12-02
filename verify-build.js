@@ -211,9 +211,54 @@ assert(!/data-action="delete-event"[^;]+confirm\(/s.test(jsContent), 'main.js re
 
 // 13. Check .gitignore rules
 const gitignoreContent = fs.readFileSync(path.join(ROOT_DIR, '.gitignore'), 'utf-8');
-['node_modules', '.next', 'dist', '.env'].forEach(rule => {
+['node_modules', '.next', 'dist', '.env', '.vercel', '*.pem'].forEach(rule => {
   assert(gitignoreContent.includes(rule), `.gitignore contains rule for: ${rule}`);
 });
+
+// 14. Security Hardening Regression Verifications
+assert(fs.existsSync(path.join(ROOT_DIR, 'prepaint.js')), 'prepaint.js external pre-paint script exists');
+try {
+  execSync('node -c prepaint.js', { cwd: ROOT_DIR });
+  assert(true, 'prepaint.js passes JavaScript syntax compiler check without errors');
+} catch (e) {
+  assert(false, `prepaint.js has syntax errors: ${e.message}`);
+}
+assert(htmlContent.includes('src="prepaint.js"'), 'index.html loads external prepaint.js');
+assert(!/<script(?![^>]*\bsrc=)[^>]*>[\s\S]*?\S[\s\S]*?<\/script>/i.test(htmlContent), 'index.html contains zero inline <script> blocks');
+assert(!/\son[a-z]+\s*=/i.test(htmlContent), 'index.html contains zero inline on* event attributes');
+const firebaseScriptTags = htmlContent.match(/<script[^>]*gstatic\.com\/firebasejs\/10\.14\.1\/[^>]*>/gi) || [];
+assert(firebaseScriptTags.length === 4, 'index.html includes 4 Firebase 10.14.1 CDN script tags');
+assert(firebaseScriptTags.every(tag => /integrity="sha384-[A-Za-z0-9+/=]+"/.test(tag) && /crossorigin="anonymous"/.test(tag)), 'All Firebase CDN scripts include SHA-384 SRI integrity and crossorigin="anonymous"');
+
+const vercelConfig = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'vercel.json'), 'utf-8'));
+const rootHeaders = (vercelConfig.headers || []).find(h => h.source === '/(.*)')?.headers || [];
+const headerKeys = rootHeaders.map(h => h.key);
+['Content-Security-Policy', 'Strict-Transport-Security', 'X-Content-Type-Options', 'X-Frame-Options', 'Referrer-Policy', 'Permissions-Policy'].forEach(k => {
+  assert(headerKeys.includes(k), `vercel.json defines security header: ${k}`);
+});
+const cspValue = rootHeaders.find(h => h.key === 'Content-Security-Policy')?.value || '';
+assert(cspValue.includes('https://*.firebasedatabase.app') && cspValue.includes('frame-src'), 'vercel.json CSP allows Firebase RTDB (*.firebasedatabase.app) and Google Maps frame-src');
+
+const siteDataApiContent = fs.readFileSync(siteDataApiPath, 'utf-8');
+assert(!siteDataApiContent.includes('x-admin-auth'), 'api/site-data.js removed unverified x-admin-auth header bypass');
+assert(siteDataApiContent.includes('verifyFirebaseIdToken'), 'api/site-data.js enforces cryptographic Firebase ID token verification');
+
+const contactApiContent = fs.readFileSync(contactApiPath, 'utf-8');
+assert(contactApiContent.includes('escapeHtml'), 'api/contact.js escapes HTML fields in email templates');
+
+const pkgJson = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'package.json'), 'utf-8'));
+assert(Boolean(pkgJson.dependencies && pkgJson.dependencies.nodemailer), 'package.json declares runtime dependency nodemailer');
+
+assert(jsContent.includes('function sanitizeUrl'), 'main.js defines sanitizeUrl protocol allowlist');
+assert(jsContent.includes('function validateAndSanitizeBlueprint'), 'main.js defines validateAndSanitizeBlueprint');
+assert(jsContent.includes('function sanitizeInlineRichHtml'), 'main.js defines sanitizeInlineRichHtml');
+assert(jsContent.includes('gallery_engagement'), 'main.js syncs public gallery comments and likes via gallery_engagement');
+assert(!jsContent.includes('const AUTH_KEY'), 'main.js removed unused AUTH_KEY');
+assert(!/\?auth=\$\{encodeURIComponent/.test(jsContent), 'main.js removed ?auth= JWT query parameter from RTDB REST URL');
+
+const dbRules = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'database.rules.json'), 'utf-8'));
+assert(dbRules.rules?.ishmt_master_blueprint?.['.write'] !== 'auth != null', 'database.rules.json restricts blueprint writes beyond auth != null');
+assert(Boolean(dbRules.rules?.gallery_engagement), 'database.rules.json defines validated gallery_engagement rules');
 
 console.log('\n----------------------------------------');
 if (errors.length === 0) {

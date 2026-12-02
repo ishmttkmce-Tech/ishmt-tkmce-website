@@ -24,7 +24,7 @@ import {
  * TeamAndMembers - Production-Grade Executive Committee & Directory Component
  * Session: 2026–27 | ISHMT TKMCE Student Chapter
  */
-export default function TeamAndMembers() {
+export default function TeamAndMembers({ isAdmin = false }) {
   // --- Directory Interactive State ---
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSemester, setSelectedSemester] = useState('All');
@@ -67,11 +67,7 @@ export default function TeamAndMembers() {
   const [selectedMember, setSelectedMember] = useState(null);
   const [editedBio, setEditedBio] = useState('');
 
-  // Check admin mode (localStorage or token)
-  const isAdmin = useMemo(() => {
-    if (typeof window === 'undefined') return false;
-    return !!(localStorage.getItem('ishmt_admin_token') || localStorage.getItem('ishmt_is_admin') === 'true');
-  }, []);
+  // Admin state is passed explicitly as a verified prop (default: false)
 
   // 4 Strict Hierarchical Vertical Tiers:
   // Tier 1 (Peak): Single centered card for Chairperson / President

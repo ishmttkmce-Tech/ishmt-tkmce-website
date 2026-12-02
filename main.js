@@ -346,7 +346,296 @@
     ]
   };
 
-  // Helper Functions for Deep Operations
+  // Helper Functions for Deep Operations & Security Sanitization
+  const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+  function isPlainObject(val) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) return false;
+    const proto = Object.getPrototypeOf(val);
+    return proto === Object.prototype || proto === null;
+  }
+
+  function stripUnsafeKeys(val) {
+    if (Array.isArray(val)) {
+      return val.map(item => stripUnsafeKeys(item));
+    }
+    if (isPlainObject(val)) {
+      const clean = {};
+      for (const key of Object.keys(val)) {
+        if (UNSAFE_OBJECT_KEYS.has(key)) continue;
+        clean[key] = stripUnsafeKeys(val[key]);
+      }
+      return clean;
+    }
+    return val;
+  }
+
+  function sanitizeUrl(url, opts = {}) {
+    const {
+      allowRelativeHash = true,
+      allowMailto = false,
+      allowDataMedia = false,
+      allowDataPdf = false,
+      fallback = '#'
+    } = opts;
+
+    if (typeof url !== 'string') return fallback;
+    const cleaned = url.replace(/[\u0000-\u001F\u007F]/g, '').trim();
+    if (!cleaned) return fallback;
+
+    if (cleaned.startsWith('#')) {
+      return allowRelativeHash ? cleaned : fallback;
+    }
+
+    if (cleaned.startsWith('/') && !cleaned.startsWith('//')) {
+      try {
+        new URL(cleaned, 'https://ishmt-tkmce.invalid');
+        return cleaned;
+      } catch (_) {
+        return fallback;
+      }
+    }
+
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned) && !cleaned.startsWith('//')) {
+      if (cleaned.includes('\\')) return fallback;
+      return cleaned;
+    }
+
+    try {
+      const base = (typeof window !== 'undefined' && window.location && window.location.origin && window.location.origin !== 'null')
+        ? window.location.origin
+        : 'https://ishmt-tkmce.invalid';
+      const parsed = new URL(cleaned, base);
+      const protocol = parsed.protocol.toLowerCase();
+
+      if (protocol === 'https:' || protocol === 'http:') {
+        return parsed.href;
+      }
+      if (protocol === 'mailto:' && allowMailto) {
+        return cleaned;
+      }
+      if (protocol === 'data:') {
+        if (allowDataMedia && /^data:(?:image\/(?:png|jpeg|webp)|video\/(?:mp4|webm))(?:;[a-z0-9.=_-]+)*;base64,[a-z0-9+/=\s]+$/i.test(cleaned)) {
+          return cleaned;
+        }
+        if (allowDataPdf && /^data:application\/pdf;base64,[a-z0-9+/=\s]+$/i.test(cleaned)) {
+          return cleaned;
+        }
+      }
+      return fallback;
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function sanitizeInlineRichHtml(rawHtml) {
+    if (!rawHtml || typeof rawHtml !== 'string') return '';
+    if (typeof DOMParser === 'undefined') {
+      return rawHtml.replace(/[<>"'&]/g, ch => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+      }[ch]));
+    }
+
+    const doc = new DOMParser().parseFromString(rawHtml, 'text/html');
+    const DROP_SUBTREE_TAGS = new Set(['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'NOSCRIPT', 'TEMPLATE']);
+    const SAFE_CRIMSON_VALUES = new Set(['#8b0d1a', '#8b1014', 'rgb(139, 13, 26)', 'rgb(139, 16, 20)']);
+
+    const sanitizeNode = (node, targetParent) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        targetParent.appendChild(document.createTextNode(node.nodeValue || ''));
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+
+      const tag = node.tagName.toUpperCase();
+      if (DROP_SUBTREE_TAGS.has(tag)) return;
+
+      if (tag === 'BR') {
+        targetParent.appendChild(document.createElement('br'));
+        return;
+      }
+
+      if (tag === 'B' || tag === 'I' || tag === 'U' || tag === 'STRONG' || tag === 'EM') {
+        const el = document.createElement(tag.toLowerCase());
+        Array.from(node.childNodes).forEach(child => sanitizeNode(child, el));
+        targetParent.appendChild(el);
+        return;
+      }
+
+      if (tag === 'SPAN' || tag === 'FONT') {
+        const rawColor = (tag === 'FONT' ? node.getAttribute('color') : (node.style && node.style.color)) || '';
+        const normalizedColor = rawColor.trim().toLowerCase();
+        const el = document.createElement('span');
+        if (SAFE_CRIMSON_VALUES.has(normalizedColor)) {
+          el.style.color = '#8B0D1A';
+        }
+        Array.from(node.childNodes).forEach(child => sanitizeNode(child, el));
+        targetParent.appendChild(el);
+        return;
+      }
+
+      if (tag === 'A') {
+        const safeHref = sanitizeUrl(node.getAttribute('href') || '', {
+          allowRelativeHash: true,
+          allowMailto: true,
+          fallback: ''
+        });
+        if (safeHref) {
+          const el = document.createElement('a');
+          el.setAttribute('href', safeHref);
+          el.setAttribute('rel', 'noopener noreferrer');
+          if (safeHref.startsWith('http://') || safeHref.startsWith('https://')) {
+            el.setAttribute('target', '_blank');
+          }
+          Array.from(node.childNodes).forEach(child => sanitizeNode(child, el));
+          targetParent.appendChild(el);
+          return;
+        }
+      }
+
+      // Unwrap unknown non-dangerous container tags (e.g., DIV, P)
+      Array.from(node.childNodes).forEach(child => sanitizeNode(child, targetParent));
+    };
+
+    const container = document.createElement('div');
+    Array.from(doc.body.childNodes).forEach(child => sanitizeNode(child, container));
+    return container.innerHTML;
+  }
+
+  function validateAndSanitizeBlueprint(bp) {
+    if (!isPlainObject(bp)) return null;
+    const clean = stripUnsafeKeys(bp);
+
+    if (!isPlainObject(clean.pages) || !Array.isArray(clean.navigation) || !isPlainObject(clean.globalTheme)) {
+      return null;
+    }
+
+    // Sanitize navigation entries
+    clean.navigation = clean.navigation
+      .filter(item => isPlainObject(item))
+      .map(item => ({
+        ...item,
+        path: typeof item.path === 'string'
+          ? sanitizeUrl(item.path, { allowRelativeHash: true })
+          : '#'
+      }));
+
+    // Sanitize homeData URLs
+    if (isPlainObject(clean.homeData) && typeof clean.homeData.primaryBtnUrl === 'string') {
+      clean.homeData.primaryBtnUrl = sanitizeUrl(clean.homeData.primaryBtnUrl, { allowRelativeHash: true });
+    }
+
+    // Sanitize page section URLs
+    for (const slug of Object.keys(clean.pages)) {
+      const page = clean.pages[slug];
+      if (!isPlainObject(page)) {
+        delete clean.pages[slug];
+        continue;
+      }
+      if (Array.isArray(page.sections)) {
+        page.sections = page.sections.filter(sec => isPlainObject(sec)).map(sec => {
+          if (isPlainObject(sec.content)) {
+            if (typeof sec.content.button1Url === 'string') {
+              sec.content.button1Url = sanitizeUrl(sec.content.button1Url, { allowRelativeHash: true });
+            }
+            if (typeof sec.content.button2Url === 'string') {
+              sec.content.button2Url = sanitizeUrl(sec.content.button2Url, { allowRelativeHash: true });
+            }
+            if (Array.isArray(sec.content.items)) {
+              sec.content.items = sec.content.items.filter(it => isPlainObject(it)).map(it => {
+                if (typeof it.linkUrl === 'string') {
+                  it.linkUrl = sanitizeUrl(it.linkUrl, { allowRelativeHash: true });
+                }
+                return it;
+              });
+            }
+          }
+          return sec;
+        });
+      }
+    }
+
+    // Sanitize & normalize galleryData
+    if (isPlainObject(clean.galleryData) && Array.isArray(clean.galleryData.posts)) {
+      clean.galleryData.posts = clean.galleryData.posts.filter(p => isPlainObject(p)).map(post => {
+        const sanitizedImageUrl = typeof post.imageUrl === 'string'
+          ? sanitizeUrl(post.imageUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: 'ishmt-logo.jpg' })
+          : 'ishmt-logo.jpg';
+        const mediaItems = (Array.isArray(post.mediaItems) && post.mediaItems.length > 0)
+          ? post.mediaItems.filter(m => isPlainObject(m)).map(m => ({
+              ...m,
+              type: m.type === 'video' ? 'video' : 'image',
+              url: sanitizeUrl(m.url, { allowRelativeHash: false, allowDataMedia: true, fallback: 'ishmt-logo.jpg' })
+            }))
+          : [{ type: 'image', url: sanitizedImageUrl, name: post.title || 'Slide 1' }];
+
+        const sanitizedPost = {
+          ...post,
+          imageUrl: sanitizedImageUrl,
+          mediaItems
+        };
+        delete sanitizedPost.likedByMe;
+        return sanitizedPost;
+      });
+    }
+
+    // Sanitize & normalize eventsData
+    if (isPlainObject(clean.eventsData) && Array.isArray(clean.eventsData.events)) {
+      clean.eventsData.events = clean.eventsData.events.filter(e => isPlainObject(e)).map(evt => {
+        const attachments = Array.isArray(evt.attachments)
+          ? evt.attachments.filter(att => isPlainObject(att)).map(att => {
+              const isPdf = att.type === 'pdf' || (att.name && String(att.name).toLowerCase().endsWith('.pdf'));
+              return {
+                ...att,
+                url: sanitizeUrl(att.url, {
+                  allowRelativeHash: false,
+                  allowDataMedia: true,
+                  allowDataPdf: isPdf,
+                  fallback: ''
+                })
+              };
+            }).filter(att => Boolean(att.url))
+          : [];
+
+        const safeReg = evt.registrationLink
+          ? sanitizeUrl(evt.registrationLink, { allowRelativeHash: true, fallback: '' })
+          : '';
+        const safeCert = evt.certificateUrl
+          ? sanitizeUrl(evt.certificateUrl, { allowRelativeHash: true, fallback: '' })
+          : '';
+        const safePoster = evt.posterUrl
+          ? sanitizeUrl(evt.posterUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' })
+          : '';
+
+        return {
+          ...evt,
+          deadline: evt.deadline !== undefined ? evt.deadline : (evt.dateTime || ''),
+          certificateUrl: safeCert,
+          registrationLink: safeReg,
+          posterUrl: safePoster,
+          attachments,
+          linkedGalleryPostId: evt.linkedGalleryPostId !== undefined ? evt.linkedGalleryPostId : ''
+        };
+      });
+    }
+
+    // Sanitize execomData avatarUrls
+    if (isPlainObject(clean.execomData)) {
+      ['seniorExecom', 'juniorExecom'].forEach(listKey => {
+        if (Array.isArray(clean.execomData[listKey])) {
+          clean.execomData[listKey] = clean.execomData[listKey].filter(m => isPlainObject(m)).map(m => ({
+            ...m,
+            avatarUrl: m.avatarUrl
+              ? (sanitizeUrl(m.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' }) || null)
+              : null
+          }));
+        }
+      });
+    }
+
+    return clean;
+  }
+
   function deepClone(obj) {
     if (obj === undefined) return undefined;
     return JSON.parse(JSON.stringify(obj));
@@ -355,9 +644,10 @@
   function deepMerge(target, source) {
     if (!source || typeof source !== 'object') return target;
     for (const key of Object.keys(source)) {
+      if (UNSAFE_OBJECT_KEYS.has(key) || !Object.prototype.hasOwnProperty.call(source, key)) continue;
       if (source[key] !== undefined) {
         if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
-          if (!target[key] || typeof target[key] !== 'object' || Array.isArray(target[key])) {
+          if (!Object.prototype.hasOwnProperty.call(target, key) || !target[key] || typeof target[key] !== 'object' || Array.isArray(target[key])) {
             target[key] = {};
           }
           deepMerge(target[key], source[key]);
@@ -374,7 +664,7 @@
     const parts = path.split('.');
     let cur = obj;
     for (let i = 0; i < parts.length; i++) {
-      if (cur == null) return undefined;
+      if (cur == null || UNSAFE_OBJECT_KEYS.has(parts[i])) return undefined;
       cur = cur[parts[i]];
     }
     return cur;
@@ -383,11 +673,12 @@
   function setDeepValue(obj, path, val) {
     if (!obj || !path) return false;
     const parts = path.split('.');
+    if (parts.some(p => UNSAFE_OBJECT_KEYS.has(p))) return false;
     let cur = obj;
     for (let i = 0; i < parts.length - 1; i++) {
       const p = parts[i];
-      if (cur[p] === undefined || cur[p] === null || typeof cur[p] !== 'object') {
-        cur[p] = /^\\d+$/.test(parts[i + 1]) ? [] : {};
+      if (!Object.prototype.hasOwnProperty.call(cur, p) || cur[p] === undefined || cur[p] === null || typeof cur[p] !== 'object') {
+        cur[p] = /^\d+$/.test(parts[i + 1]) ? [] : {};
       }
       cur = cur[p];
     }
@@ -499,7 +790,8 @@
   // 3. CENTRAL DATA STORE (localStorage + Real-time Cross-tab Sync)
   // ==========================================================================
   const STORAGE_KEY = 'ishmt_site_blueprint_v25_events_synced';
-  const AUTH_KEY = 'ishmt_admin_session';
+  const GALLERY_LIKES_STORAGE_KEY = 'ishmt_gallery_liked_posts_v1';
+  const GALLERY_LOCAL_ENGAGEMENT_KEY = 'ishmt_gallery_engagement_local_v1';
 
   // 100% Free Firebase Cloud Configuration for Real-time Multi-Device Sync
   const FIREBASE_CONFIG = {
@@ -518,8 +810,13 @@
     firestoreDb: null,
     rtdb: null,
     isFirebaseReady: false,
+    galleryEngagement: {},
+    _localEngagementFallback: {},
 
     init() {
+      // Load per-browser local engagement fallback (used only when offline/rules pending)
+      this._loadLocalEngagementFallback();
+
       // Initialize Firebase (supports both Firestore and RTDB)
       this.initFirebase();
 
@@ -547,7 +844,12 @@
         if (saved) {
           try {
             const parsed = JSON.parse(saved);
-            this.blueprint = deepMerge(deepClone(DEFAULT_BLUEPRINT), parsed);
+            const merged = isPlainObject(parsed)
+              ? deepMerge(deepClone(DEFAULT_BLUEPRINT), stripUnsafeKeys(parsed))
+              : deepClone(DEFAULT_BLUEPRINT);
+            const validated = validateAndSanitizeBlueprint(merged);
+            this.blueprint = validated || deepClone(DEFAULT_BLUEPRINT);
+
             // Ensure galleryData exists with mediaItems
             if (!this.blueprint.galleryData || !Array.isArray(this.blueprint.galleryData.posts)) {
               this.blueprint.galleryData = deepClone(DEFAULT_GALLERY_DATA);
@@ -586,7 +888,7 @@
           }
         } else {
           this.blueprint = deepClone(DEFAULT_BLUEPRINT);
-          this.save(this.blueprint, false);
+          this.save(this.blueprint, false, false);
         }
       } catch (e) {
         console.warn('Error initializing SiteStore, using default blueprint:', e);
@@ -595,28 +897,37 @@
 
       this.applyThemeVariables();
 
-      // Initiate asynchronous cloud sync
+      // Initiate asynchronous cloud sync (and public gallery engagement sync)
       this.syncFromCloud();
+      this.syncGalleryEngagementFromCloud();
 
-      // If this session is an authenticated Admin, verify if cloud is empty and auto-seed if needed
-      if (typeof AuthService !== 'undefined' && AuthService.isAuthenticated && AuthService.isAuthenticated()) {
-        setTimeout(async () => {
+      // Wait for verified Firebase Auth readiness before auto-seeding an empty cloud
+      if (typeof AuthService !== 'undefined' && AuthService.waitForAuthReady) {
+        AuthService.waitForAuthReady().then(async (user) => {
+          if (!user) return;
           try {
-            const checkRes = await fetch('https://ishmt-tkmce-default-rtdb.asia-southeast1.firebasedatabase.app/ishmt_master_blueprint.json');
+            const checkRes = await fetch(`${FIREBASE_CONFIG.databaseURL}/ishmt_master_blueprint.json`);
+            if (!checkRes.ok) return;
             const data = await checkRes.json();
             if (!data && this.blueprint) {
               console.log('[SiteStore] Cloud is currently empty. Auto-seeding from admin session...');
               await this.syncToCloud(this.blueprint);
             }
           } catch (_) {}
-        }, 1500);
+        });
       }
 
       // Listen for cross-tab updates!
       window.addEventListener('storage', (e) => {
         if (e.key === STORAGE_KEY && e.newValue) {
           try {
-            this.blueprint = JSON.parse(e.newValue);
+            const parsed = JSON.parse(e.newValue);
+            const validated = validateAndSanitizeBlueprint(parsed);
+            if (!validated) {
+              console.warn('[SiteStore] Ignored invalid cross-tab blueprint payload.');
+              return;
+            }
+            this.blueprint = validated;
             this.applyThemeVariables();
             App.onBlueprintUpdated();
             App.showToast('Site blueprint updated from another tab.');
@@ -625,6 +936,251 @@
           }
         }
       });
+    },
+
+    _loadLocalEngagementFallback() {
+      try {
+        const raw = localStorage.getItem(GALLERY_LOCAL_ENGAGEMENT_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (isPlainObject(parsed)) {
+            this._localEngagementFallback = stripUnsafeKeys(parsed);
+          }
+        }
+      } catch (_) {
+        this._localEngagementFallback = {};
+      }
+    },
+
+    _saveLocalEngagementFallback() {
+      try {
+        localStorage.setItem(GALLERY_LOCAL_ENGAGEMENT_KEY, JSON.stringify(this._localEngagementFallback));
+      } catch (_) {}
+    },
+
+    getLikedPostIds() {
+      try {
+        const raw = localStorage.getItem(GALLERY_LIKES_STORAGE_KEY);
+        if (!raw) return new Set();
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          return new Set(parsed.filter(id => typeof id === 'string'));
+        }
+      } catch (_) {}
+      return new Set();
+    },
+
+    isPostLikedByMe(postId) {
+      if (!postId) return false;
+      return this.getLikedPostIds().has(postId);
+    },
+
+    setPostLikedByMe(postId, liked) {
+      if (!postId) return;
+      const set = this.getLikedPostIds();
+      if (liked) set.add(postId);
+      else set.delete(postId);
+      try {
+        localStorage.setItem(GALLERY_LIKES_STORAGE_KEY, JSON.stringify(Array.from(set)));
+      } catch (_) {}
+    },
+
+    getGalleryPostStats(post) {
+      if (!post) return { likes: 0, likedByMe: false, comments: [] };
+      const eng = (this.galleryEngagement && isPlainObject(this.galleryEngagement[post.id])) ? this.galleryEngagement[post.id] : {};
+      const localEng = (this._localEngagementFallback && isPlainObject(this._localEngagementFallback[post.id])) ? this._localEngagementFallback[post.id] : {};
+
+      const rtdbLikesDelta = typeof eng.likes === 'number'
+        ? eng.likes
+        : (typeof localEng.likes === 'number' ? localEng.likes : 0);
+      const likes = Math.max(0, (Number(post.likes) || 0) + rtdbLikesDelta);
+      const likedByMe = this.isPostLikedByMe(post.id);
+
+      const baseComments = Array.isArray(post.comments) ? post.comments : [];
+      const seenIds = new Set();
+      const mergedComments = [];
+
+      baseComments.forEach(c => {
+        if (c && c.id && !seenIds.has(c.id)) {
+          seenIds.add(c.id);
+          mergedComments.push(c);
+        }
+      });
+
+      const extraMap = {};
+      if (isPlainObject(localEng.comments)) {
+        Object.keys(localEng.comments).forEach(k => {
+          if (!UNSAFE_OBJECT_KEYS.has(k) && isPlainObject(localEng.comments[k])) {
+            extraMap[k] = localEng.comments[k];
+          }
+        });
+      }
+      if (isPlainObject(eng.comments)) {
+        Object.keys(eng.comments).forEach(k => {
+          if (!UNSAFE_OBJECT_KEYS.has(k) && isPlainObject(eng.comments[k])) {
+            extraMap[k] = eng.comments[k];
+          }
+        });
+      }
+
+      Object.values(extraMap)
+        .sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')))
+        .forEach(c => {
+          if (c && c.id && !seenIds.has(c.id) && typeof c.text === 'string') {
+            seenIds.add(c.id);
+            mergedComments.push({
+              id: String(c.id),
+              name: String(c.name || 'Visitor').slice(0, 40),
+              text: String(c.text).slice(0, 240),
+              timestamp: String(c.timestamp || 'Recently')
+            });
+          }
+        });
+
+      return { likes, likedByMe, comments: mergedComments };
+    },
+
+    toggleGalleryLike(postId, forceHeart = false) {
+      if (!postId) return null;
+      const bp = this.get();
+      const post = (bp.galleryData && bp.galleryData.posts || []).find(p => p.id === postId);
+      if (!post) return null;
+
+      const wasLiked = this.isPostLikedByMe(postId);
+      if (forceHeart && wasLiked) {
+        return this.getGalleryPostStats(post);
+      }
+
+      const newLiked = forceHeart ? true : !wasLiked;
+      const delta = newLiked ? 1 : -1;
+      this.setPostLikedByMe(postId, newLiked);
+
+      if (!this.galleryEngagement[postId] || !isPlainObject(this.galleryEngagement[postId])) {
+        this.galleryEngagement[postId] = {};
+      }
+      const curLocal = typeof this.galleryEngagement[postId].likes === 'number'
+        ? this.galleryEngagement[postId].likes
+        : ((this._localEngagementFallback[postId] && typeof this._localEngagementFallback[postId].likes === 'number')
+            ? this._localEngagementFallback[postId].likes
+            : 0);
+      const nextLocal = Math.max(0, curLocal + delta);
+      this.galleryEngagement[postId].likes = nextLocal;
+
+      if (!this._localEngagementFallback[postId]) this._localEngagementFallback[postId] = {};
+      this._localEngagementFallback[postId].likes = nextLocal;
+      this._saveLocalEngagementFallback();
+
+      if (this.rtdb) {
+        try {
+          this.rtdb.ref(`gallery_engagement/${postId}/likes`).transaction(
+            (cur) => Math.max(0, (typeof cur === 'number' ? cur : 0) + delta),
+            (err, committed, snapshot) => {
+              if (err) {
+                console.warn('[SiteStore] RTDB like transaction notice:', err.message || err);
+                return;
+              }
+              if (committed && snapshot) {
+                if (!this.galleryEngagement[postId]) this.galleryEngagement[postId] = {};
+                this.galleryEngagement[postId].likes = snapshot.val() || 0;
+                this.refreshGalleryEngagementDom(postId);
+              }
+            }
+          );
+        } catch (err) {
+          console.warn('[SiteStore] RTDB like fallback:', err && err.message ? err.message : err);
+        }
+      }
+
+      return this.getGalleryPostStats(post);
+    },
+
+    postGalleryComment(postId, name, text) {
+      if (!postId) return null;
+      const bp = this.get();
+      const post = (bp.galleryData && bp.galleryData.posts || []).find(p => p.id === postId);
+      if (!post) return null;
+
+      const cleanName = String(name || 'Visitor').trim().slice(0, 40) || 'Visitor';
+      const cleanText = String(text || '').trim().slice(0, 240);
+      if (!cleanText) return null;
+
+      const newComment = {
+        id: 'c-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+        name: cleanName,
+        text: cleanText,
+        timestamp: 'Just now'
+      };
+
+      if (!this.galleryEngagement[postId] || !isPlainObject(this.galleryEngagement[postId])) {
+        this.galleryEngagement[postId] = {};
+      }
+      if (!isPlainObject(this.galleryEngagement[postId].comments)) {
+        this.galleryEngagement[postId].comments = {};
+      }
+      this.galleryEngagement[postId].comments[newComment.id] = newComment;
+
+      if (!this._localEngagementFallback[postId]) this._localEngagementFallback[postId] = {};
+      if (!isPlainObject(this._localEngagementFallback[postId].comments)) {
+        this._localEngagementFallback[postId].comments = {};
+      }
+      this._localEngagementFallback[postId].comments[newComment.id] = newComment;
+      this._saveLocalEngagementFallback();
+
+      (async () => {
+        try {
+          if (this.rtdb) {
+            await this.rtdb.ref(`gallery_engagement/${postId}/comments/${newComment.id}`).set(newComment);
+          } else {
+            const res = await fetch(`${FIREBASE_CONFIG.databaseURL}/gallery_engagement/${encodeURIComponent(postId)}/comments/${encodeURIComponent(newComment.id)}.json`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(newComment)
+            });
+            if (!res.ok) {
+              console.warn('[SiteStore] RTDB comment REST PUT notice:', res.status);
+            }
+          }
+        } catch (err) {
+          console.warn('[SiteStore] RTDB comment write notice (offline or rules pending):', err && err.message ? err.message : err);
+        }
+      })();
+
+      return newComment;
+    },
+
+    refreshGalleryEngagementDom(targetPostId = null) {
+      const bp = this.get();
+      const posts = (bp.galleryData && bp.galleryData.posts) || [];
+      const postsToUpdate = targetPostId ? posts.filter(p => p.id === targetPostId) : posts;
+
+      postsToUpdate.forEach(post => {
+        const stats = this.getGalleryPostStats(post);
+        const gridLikeVal = document.getElementById(`grid-like-val-${post.id}`);
+        if (gridLikeVal) gridLikeVal.textContent = stats.likes;
+        const gridCommentVal = document.getElementById(`grid-comment-val-${post.id}`);
+        if (gridCommentVal) gridCommentVal.textContent = stats.comments.length;
+        const feedLikes = document.getElementById(`feed-likes-${post.id}`);
+        if (feedLikes) feedLikes.textContent = `${stats.likes} likes`;
+
+        const postModal = document.getElementById('gallery-post-modal');
+        if (postModal && postModal.classList.contains('open') && postModal.getAttribute('data-current-post-id') === post.id) {
+          const modalLikesCount = document.getElementById('gallery-modal-likes-count');
+          if (modalLikesCount) modalLikesCount.textContent = `${stats.likes} likes`;
+        }
+      });
+    },
+
+    async syncGalleryEngagementFromCloud() {
+      try {
+        const res = await fetch(`${FIREBASE_CONFIG.databaseURL}/gallery_engagement.json`);
+        if (res.ok) {
+          const val = await res.json();
+          if (val && isPlainObject(val)) {
+            this.galleryEngagement = stripUnsafeKeys(val);
+            this.refreshGalleryEngagementDom();
+          }
+        }
+      } catch (_) {}
     },
 
     initFirebase() {
@@ -655,7 +1211,7 @@
 
           // Set up real-time listener: instantly updates whenever admin publishes
           this.listenToRealtimeCloudUpdates();
-          this.updateCloudStatusBadge(true, 'Firebase Connected (Live)');
+          this.updateCloudStatusBadge(this.isFirebaseReady, this.isFirebaseReady ? 'Firebase Connected (Live)' : 'Local Storage Only');
         } else {
           this.updateCloudStatusBadge(false, 'Local Storage Only');
         }
@@ -697,7 +1253,10 @@
               if (doc.exists) {
                 const cloudData = doc.data();
                 if (cloudData && cloudData.blueprint) {
-                  this.applyIncomingCloudBlueprint(cloudData.blueprint, 'Firestore');
+                  const bpPayload = cloudData.updatedAt && !cloudData.blueprint.updatedAt
+                    ? { ...cloudData.blueprint, updatedAt: cloudData.updatedAt }
+                    : cloudData.blueprint;
+                  this.applyIncomingCloudBlueprint(bpPayload, 'Firestore');
                 }
               }
             }, (err) => {
@@ -706,24 +1265,50 @@
         } catch (_) {}
       }
 
-      // 2. Also attach Realtime Database listener
+      // 2. Also attach Realtime Database listener (with try/catch and error callback)
       if (this.rtdb) {
         try {
           this.rtdb.ref('ishmt_master_blueprint').on('value', (snapshot) => {
             const val = snapshot.val();
             if (val) {
-              const cloudBlueprint = typeof val === 'string' ? JSON.parse(val) : val;
-              this.applyIncomingCloudBlueprint(cloudBlueprint, 'RealtimeDB');
+              try {
+                const cloudBlueprint = typeof val === 'string' ? JSON.parse(val) : val;
+                this.applyIncomingCloudBlueprint(cloudBlueprint, 'RealtimeDB');
+              } catch (parseErr) {
+                console.warn('[SiteStore] Malformed RTDB blueprint ignored:', parseErr.message);
+              }
             }
+          }, (err) => {
+            console.warn('[SiteStore] RTDB blueprint listener warning:', err && err.message ? err.message : err);
+          });
+
+          // 3. Public Gallery Engagement real-time listener
+          this.rtdb.ref('gallery_engagement').on('value', (snapshot) => {
+            const val = snapshot.val();
+            if (val && isPlainObject(val)) {
+              this.galleryEngagement = stripUnsafeKeys(val);
+              this.refreshGalleryEngagementDom();
+            }
+          }, (err) => {
+            console.warn('[SiteStore] RTDB gallery_engagement listener notice:', err && err.message ? err.message : err);
           });
         } catch (_) {}
       }
     },
 
     applyIncomingCloudBlueprint(cloudBlueprint, source = 'Cloud') {
-      if (!cloudBlueprint) return;
-      // Overwrite local blueprint with authoritative cloud blueprint
-      this.blueprint = cloudBlueprint;
+      const validated = validateAndSanitizeBlueprint(cloudBlueprint);
+      if (!validated) return;
+
+      // Prevent stale RTDB/Firestore race overwrites by comparing updatedAt timestamps
+      const currentTs = this.blueprint && this.blueprint.updatedAt ? Date.parse(this.blueprint.updatedAt) : 0;
+      const incomingTs = validated.updatedAt ? Date.parse(validated.updatedAt) : 0;
+      if (!isNaN(currentTs) && !isNaN(incomingTs) && currentTs > 0 && incomingTs > 0 && incomingTs < currentTs) {
+        console.log(`[SiteStore] Ignored stale cloud update from ${source}.`);
+        return;
+      }
+
+      this.blueprint = validated;
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(this.blueprint));
       } catch (_) {}
@@ -735,7 +1320,7 @@
     async syncFromCloud() {
       // 1. Direct fetch from Firebase RTDB REST endpoint (instant, zero delay, works on every mobile browser)
       try {
-        const rtdbRes = await fetch('https://ishmt-tkmce-default-rtdb.asia-southeast1.firebasedatabase.app/ishmt_master_blueprint.json');
+        const rtdbRes = await fetch(`${FIREBASE_CONFIG.databaseURL}/ishmt_master_blueprint.json`);
         if (rtdbRes.ok) {
           const val = await rtdbRes.json();
           if (val) {
@@ -768,7 +1353,10 @@
           if (doc.exists) {
             const cloudData = doc.data();
             if (cloudData && cloudData.blueprint) {
-              this.applyIncomingCloudBlueprint(cloudData.blueprint, 'Firestore Fetch');
+              const bpPayload = cloudData.updatedAt && !cloudData.blueprint.updatedAt
+                ? { ...cloudData.blueprint, updatedAt: cloudData.updatedAt }
+                : cloudData.blueprint;
+              this.applyIncomingCloudBlueprint(bpPayload, 'Firestore Fetch');
               return;
             }
           }
@@ -791,75 +1379,86 @@
     },
 
     async syncToCloud(blueprint) {
-      if (!blueprint) return;
-      let savedToFirebase = false;
-      // Serialize blueprint to JSON string: prevents Firebase key path errors with forward slashes (e.g. '/events', '/team')
-      const serialized = JSON.stringify(blueprint);
+      if (!blueprint || !AuthService.isAuthenticated()) return false;
+      const sanitized = validateAndSanitizeBlueprint(blueprint);
+      if (!sanitized) return false;
+
+      const timestamp = new Date().toISOString();
+      sanitized.updatedAt = timestamp;
+      this.blueprint = sanitized;
+
+      let savedToRtdb = false;
+      let savedToFirestore = false;
+      let savedToApi = false;
+
+      const serialized = JSON.stringify(sanitized);
       const idToken = await AuthService.getIdToken();
 
-      // 1. Save via Realtime Database SDK (SDK automatically carries verified Firebase Auth user credentials)
+      // 1. Save via Realtime Database SDK (relies on authenticated RTDB SDK session, no token in URLs)
       if (this.rtdb) {
         try {
           await this.rtdb.ref('ishmt_master_blueprint').set(serialized);
-          savedToFirebase = true;
+          savedToRtdb = true;
           console.log('[SiteStore] Saved blueprint to Firebase Realtime Database SDK with authenticated token.');
         } catch (rtErr) {
           console.warn('[SiteStore] RTDB SDK write notice:', rtErr.message);
         }
       }
 
-      // 2. Direct REST PUT to Firebase Realtime Database with ?auth=idToken parameter
-      try {
-        const restUrl = idToken
-          ? `https://ishmt-tkmce-default-rtdb.asia-southeast1.firebasedatabase.app/ishmt_master_blueprint.json?auth=${encodeURIComponent(idToken)}`
-          : 'https://ishmt-tkmce-default-rtdb.asia-southeast1.firebasedatabase.app/ishmt_master_blueprint.json';
-        const restRes = await fetch(restUrl, {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(serialized)
-        });
-        if (restRes.ok) {
-          savedToFirebase = true;
-          console.log('[SiteStore] Saved blueprint to Firebase RTDB via authenticated REST.');
-        } else if (restRes.status === 401 || restRes.status === 403) {
-          console.warn('[SiteStore] Firebase RTDB rejected write: Authenticated Admin session token required.');
-        }
-      } catch (restErr) {
-        console.warn('[SiteStore] REST RTDB sync notice:', restErr.message);
-      }
-
-      // 3. Save directly to Firestore if active
+      // 2. Save directly to Firestore if active
       if (this.firestoreDb && AuthService.isAuthenticated()) {
         try {
           await this.firestoreDb.collection('ishmt_site').doc('master_blueprint').set({
-            blueprint,
-            updatedAt: new Date().toISOString(),
+            blueprint: sanitized,
+            updatedAt: timestamp,
             author: AuthService.getUserEmail() || 'ISHMT Admin'
           });
-          savedToFirebase = true;
+          savedToFirestore = true;
           console.log('[SiteStore] Saved blueprint to Firebase Firestore with verified admin auth.');
         } catch (fsErr) {
           console.warn('[SiteStore] Firestore write error:', fsErr.message);
         }
       }
 
-      if (savedToFirebase) {
-        App.showToast('✅ Saved & Synced Live to All Devices via Firebase!');
+      // 3. Also push to /api/site-data with Authorization Bearer header (skip if no idToken)
+      if (idToken) {
+        try {
+          const res = await fetch('/api/site-data', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'Authorization': `Bearer ${idToken}`
+            },
+            body: JSON.stringify({
+              blueprint: sanitized,
+              timestamp
+            })
+          });
+          if (res.ok) {
+            savedToApi = true;
+          } else {
+            const errBody = await res.json().catch(() => ({}));
+            console.warn('[SiteStore] /api/site-data sync rejected:', res.status, errBody.error || '');
+          }
+        } catch (apiErr) {
+          console.warn('[SiteStore] /api/site-data sync error:', apiErr.message);
+        }
       }
 
-      // 4. Also push to /api/site-data with Authorization Bearer header
-      try {
-        const headers = { 'Content-Type': 'application/json' };
-        if (idToken) headers['Authorization'] = `Bearer ${idToken}`;
-        await fetch('/api/site-data', {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            blueprint,
-            timestamp: new Date().toISOString()
-          })
-        });
-      } catch (_) {}
+      if (savedToRtdb || savedToFirestore) {
+        if (!savedToApi && idToken) {
+          App.showToast('⚠️ Synced to Firebase, but /api/site-data backup returned an error.');
+        } else {
+          App.showToast('✅ Saved & Synced Live to All Devices via Firebase!');
+        }
+        return true;
+      } else if (savedToApi) {
+        App.showToast('⚠️ Synced to Vercel API backup, but Firebase write failed.');
+        return true;
+      } else {
+        App.showToast('⚠️ Cloud sync failed. Changes saved locally only.');
+        return false;
+      }
     },
 
     get() {
@@ -867,7 +1466,9 @@
     },
 
     save(newConfig, notify = true, syncCloud = true) {
-      this.blueprint = newConfig;
+      const validated = validateAndSanitizeBlueprint(newConfig) || deepClone(DEFAULT_BLUEPRINT);
+      validated.updatedAt = new Date().toISOString();
+      this.blueprint = validated;
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(this.blueprint));
       } catch (e) {
@@ -883,6 +1484,7 @@
     },
 
     resetToDefault() {
+      if (!AuthService.isAuthenticated()) return;
       this.blueprint = deepClone(DEFAULT_BLUEPRINT);
       this.save(this.blueprint, true);
     },
@@ -953,12 +1555,24 @@
     _authReadyResolvers: [],
 
     init() {
-      if (typeof window !== 'undefined' && window.firebase && window.firebase.auth) {
+      if (typeof window !== 'undefined' && window.firebase) {
         try {
+          if (!window.firebase.apps || window.firebase.apps.length === 0) {
+            if (typeof SiteStore !== 'undefined' && SiteStore.initFirebase) {
+              SiteStore.initFirebase();
+            } else {
+              window.firebase.initializeApp(FIREBASE_CONFIG);
+            }
+          }
+          if (!window.firebase.auth) {
+            this.isAuthReady = true;
+            this._resolveAuthReady();
+            return;
+          }
           this.authInstance = window.firebase.auth();
 
-          // Set local persistence so admin session persists securely across reloads/tabs
-          this.authInstance.setPersistence(window.firebase.auth.Auth.Persistence.LOCAL).catch(() => {});
+          // Use session persistence so admin session expires on tab/browser close (safer on shared lab PCs)
+          this.authInstance.setPersistence(window.firebase.auth.Auth.Persistence.SESSION).catch(() => {});
 
           // Real-time listener for authentication state changes
           this.authInstance.onAuthStateChanged(async (user) => {
@@ -1052,6 +1666,11 @@
       }
       this.currentUser = null;
       this.currentIdToken = null;
+      if (typeof SiteStore !== 'undefined' && SiteStore.syncFromCloud) {
+        try {
+          await SiteStore.syncFromCloud();
+        } catch (_) {}
+      }
     }
   };
 
@@ -1264,8 +1883,11 @@
       // Render Header Navigation Links
       this.renderNav(blueprint.navigation, cleanRoute);
 
-      // Resolve Page Data
-      const page = blueprint.pages[cleanRoute] || blueprint.pages['/'] || { sections: [] };
+      // Resolve Page Data (Object.hasOwn prevents prototype property lookup)
+      const pagesMap = (blueprint && blueprint.pages && typeof blueprint.pages === 'object') ? blueprint.pages : {};
+      const page = Object.hasOwn(pagesMap, cleanRoute)
+        ? pagesMap[cleanRoute]
+        : (Object.hasOwn(pagesMap, '/') ? pagesMap['/'] : { sections: [] });
 
       // Render Dynamic Sections
       contentEl.innerHTML = '';
@@ -1299,15 +1921,16 @@
       const navEl = document.getElementById('header-nav');
       const mobileNavEl = document.getElementById('mobile-nav-links');
 
-      const linksHtml = navItems
-        .filter(item => item.isPublic !== false)
+      const linksHtml = (navItems || [])
+        .filter(item => item && item.isPublic !== false)
         .map(item => {
           const isActive = (item.path === currentRoute) ? 'active' : '';
-          const isExternal = item.isExternal || (item.path && item.path.startsWith('http'));
-          const href = isExternal ? item.path : (item.path === '/' ? '#/' : `#${item.path}`);
-          const target = isExternal ? 'target="_blank" rel="noopener noreferrer"' : '';
+          const isExternal = item.isExternal || (item.path && String(item.path).startsWith('http'));
+          const rawHref = isExternal ? item.path : (item.path === '/' ? '#/' : `#${item.path}`);
+          const safeHref = sanitizeUrl(rawHref, { allowRelativeHash: true });
+          const target = (isExternal && safeHref !== '#' && !safeHref.startsWith('#')) ? 'target="_blank" rel="noopener noreferrer"' : '';
           const ctaClass = item.isCta ? 'nav-link-join' : '';
-          return `<a href="${href}" ${target} class="nav-link ${ctaClass} ${isActive}" data-nav-id="${item.id}">${this.escapeHtml(item.label)}</a>`;
+          return `<a href="${this.escapeHtml(safeHref)}" ${target} class="nav-link ${ctaClass} ${isActive}" data-nav-id="${this.escapeHtml(item.id)}">${this.escapeHtml(item.label)}</a>`;
         })
         .join('');
 
@@ -1317,6 +1940,8 @@
 
     generateBlockHtml(section, isAdminMode = false, pageSlug = '/') {
       const { id, type, layout = {}, content = {} } = section;
+      const safeSectionId = this.escapeHtml(id);
+      const safeType = this.escapeHtml(type);
 
       let innerContent = '';
 
@@ -1331,7 +1956,7 @@
       } else if (type === 'academic-gallery') {
         innerContent = this.generateAcademicGalleryHtml(section, isAdminMode, pageSlug);
       } else {
-        const secPath = `pages.${pageSlug}.sections.${id}.content`;
+        const secPath = this.escapeHtml(`pages.${pageSlug}.sections.${id}.content`);
 
         switch (type) {
           case 'hero':
@@ -1339,6 +1964,8 @@
             const hasActions = Boolean(content.button1Text || content.button2Text);
             const hasTitle = Boolean(content.title && content.title.trim());
             const hasSubtitle = Boolean(content.subtitle && content.subtitle.trim());
+            const safeBtn1Url = this.escapeHtml(sanitizeUrl(content.button1Url, { allowRelativeHash: true }));
+            const safeBtn2Url = this.escapeHtml(sanitizeUrl(content.button2Url, { allowRelativeHash: true }));
 
             innerContent = `
               <div class="hero-block ${!hasHeroCard ? 'full-width-text' : ''}">
@@ -1349,8 +1976,8 @@
                     ${hasSubtitle || isAdminMode ? `<p class="section-desc" ${isAdminMode ? `data-edit-path="${secPath}.subtitle" title="Click to edit description"` : ''}>${this.escapeHtml(content.subtitle || (isAdminMode ? 'Click to add detailed subtitle description...' : ''))}</p>` : ''}
                     ${hasActions || isAdminMode ? `
                       <div class="block-actions">
-                        ${content.button1Text || isAdminMode ? `<a href="${content.button1Url || '#'}" class="btn btn-primary"><span ${isAdminMode ? `data-edit-path="${secPath}.button1Text" title="Click to edit button"` : ''}>${this.escapeHtml(content.button1Text || 'Button 1')}</span></a>` : ''}
-                        ${content.button2Text || isAdminMode ? `<a href="${content.button2Url || '#'}" class="btn btn-outline"><span ${isAdminMode ? `data-edit-path="${secPath}.button2Text" title="Click to edit button"` : ''}>${this.escapeHtml(content.button2Text || 'Button 2')}</span></a>` : ''}
+                        ${content.button1Text || isAdminMode ? `<a href="${safeBtn1Url}" class="btn btn-primary"><span ${isAdminMode ? `data-edit-path="${secPath}.button1Text" title="Click to edit button"` : ''}>${this.escapeHtml(content.button1Text || 'Button 1')}</span></a>` : ''}
+                        ${content.button2Text || isAdminMode ? `<a href="${safeBtn2Url}" class="btn btn-outline"><span ${isAdminMode ? `data-edit-path="${secPath}.button2Text" title="Click to edit button"` : ''}>${this.escapeHtml(content.button2Text || 'Button 2')}</span></a>` : ''}
                       </div>
                     ` : ''}
                   </div>
@@ -1369,18 +1996,22 @@
             break;
 
           case 'grid-cards':
+            const safeCols = parseInt(layout.columns, 10) || 2;
             innerContent = `
               ${content.eyebrow || isAdminMode ? `<div class="badge-eyebrow" ${isAdminMode ? `data-edit-path="${secPath}.eyebrow" title="Click to edit eyebrow"` : ''}>${this.escapeHtml(content.eyebrow || '')}</div>` : ''}
               <h2 class="section-heading" ${isAdminMode ? `data-edit-path="${secPath}.title" title="Click to edit heading"` : ''}>${this.escapeHtml(content.title || '')}</h2>
               <p class="section-desc" ${isAdminMode ? `data-edit-path="${secPath}.description" title="Click to edit description"` : ''}>${this.escapeHtml(content.description || '')}</p>
               ${(content.items && content.items.length > 0) ? `
-                <div class="cards-grid cols-${layout.columns || 2}" style="margin-top: 2rem;">
-                ${(content.items || []).map((card, idx) => `
+                <div class="cards-grid cols-${safeCols}" style="margin-top: 2rem;">
+                ${(content.items || []).map((card, idx) => {
+                  const safeCardId = this.escapeHtml(card.id);
+                  const safeCardLink = this.escapeHtml(sanitizeUrl(card.linkUrl, { allowRelativeHash: true }));
+                  return `
                   <div class="card-item ${isAdminMode ? 'studio-card-wrapper' : ''}">
                     ${isAdminMode ? `
                       <div class="studio-card-actions">
-                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="event" data-section-id="${id}" data-card-id="${card.id}" title="Duplicate Card">❐ Duplicate</button>
-                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="event" data-section-id="${id}" data-card-id="${card.id}" title="Delete Card">🗑 Delete</button>
+                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="event" data-section-id="${safeSectionId}" data-card-id="${safeCardId}" title="Duplicate Card">❐ Duplicate</button>
+                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="event" data-section-id="${safeSectionId}" data-card-id="${safeCardId}" title="Delete Card">🗑 Delete</button>
                       </div>
                     ` : ''}
                     <div>
@@ -1388,9 +2019,10 @@
                       <h3 class="card-title" ${isAdminMode ? `data-edit-path="${secPath}.items.${idx}.title" title="Click to edit title"` : ''}>${this.escapeHtml(card.title || '')}</h3>
                       <p class="card-desc" ${isAdminMode ? `data-edit-path="${secPath}.items.${idx}.description" title="Click to edit description"` : ''}>${this.escapeHtml(card.description || '')}</p>
                     </div>
-                    ${card.linkText || isAdminMode ? `<a href="${card.linkUrl || '#'}" class="card-link"><span ${isAdminMode ? `data-edit-path="${secPath}.items.${idx}.linkText" title="Click to edit link"` : ''}>${this.escapeHtml(card.linkText || 'Details →')}</span></a>` : ''}
+                    ${card.linkText || isAdminMode ? `<a href="${safeCardLink}" class="card-link"><span ${isAdminMode ? `data-edit-path="${secPath}.items.${idx}.linkText" title="Click to edit link"` : ''}>${this.escapeHtml(card.linkText || 'Details →')}</span></a>` : ''}
                   </div>
-                `).join('')}
+                `;
+                }).join('')}
               </div>
             ` : `
               <div class="events-empty-state" style="text-align: center; padding: 3.5rem 2rem; background: #FFFFFF; border-radius: 12px; border: 1px dashed rgba(139, 13, 26, 0.22); box-shadow: 0 4px 16px rgba(0,0,0,0.02); margin-top: 1.5rem;">
@@ -1407,7 +2039,7 @@
               </div>
             `}
             ${isAdminMode ? `
-              <div class="studio-add-card-placeholder" data-action="add-event-card" data-section-id="${id}" style="margin-top: 1.5rem;">
+              <div class="studio-add-card-placeholder" data-action="add-event-card" data-section-id="${safeSectionId}" style="margin-top: 1.5rem;">
                 <span style="font-size: 1.4rem; font-weight: 700; color: #8B1014;">+ Add New Event Card</span>
                 <span style="font-size: 0.85rem; color: #6B7280; margin-top: 4px;">Click to append a workshop, seminar, or competition card</span>
               </div>
@@ -1416,15 +2048,16 @@
           break;
 
           default:
-            innerContent = `<div class="section-desc">Custom section: ${this.escapeHtml(type)}</div>`;
+            innerContent = `<div class="section-desc">Custom section: ${safeType}</div>`;
         }
       }
 
       const isCustomFullBleed = type === 'academic-home' || type === 'academic-events' || type === 'academic-contact' || type === 'execom-directory';
-      const widthClass = layout.containerWidth || 'boxed';
-      const padClass = `pad-${layout.paddingY || 'md'}`;
-      const bgClass = `bg-${layout.bgType || 'canvas'}`;
-      const alignClass = `align-${layout.alignment || 'left'}`;
+      const safeSlugToken = (val, def) => String(val || def).replace(/[^a-z0-9_-]/gi, '') || def;
+      const widthClass = safeSlugToken(layout.containerWidth, 'boxed');
+      const padClass = `pad-${safeSlugToken(layout.paddingY, 'md')}`;
+      const bgClass = `bg-${safeSlugToken(layout.bgType, 'canvas')}`;
+      const alignClass = `align-${safeSlugToken(layout.alignment, 'left')}`;
 
       const renderedBlock = isCustomFullBleed ? innerContent : `
         <section class="page-section ${bgClass} ${padClass} ${alignClass}">
@@ -1436,14 +2069,14 @@
 
       if (isAdminMode) {
         return `
-          <div class="canvas-block-wrapper" data-section-id="${id}">
+          <div class="canvas-block-wrapper" data-section-id="${safeSectionId}">
             <div class="block-hover-toolbar">
-              <span class="canvas-toolbar-btn" style="color: #9CA3AF;">[${type}]</span>
-              <button class="canvas-toolbar-btn btn-action-move-up" data-section-id="${id}" title="Move Up">▲</button>
-              <button class="canvas-toolbar-btn btn-action-move-down" data-section-id="${id}" title="Move Down">▼</button>
-              <button class="canvas-toolbar-btn btn-action-edit" data-section-id="${id}" title="Edit in Inspector">✎ Inspector</button>
-              <button class="canvas-toolbar-btn btn-action-duplicate" data-section-id="${id}" title="Duplicate Section">❐</button>
-              <button class="canvas-toolbar-btn btn-delete btn-action-delete" data-section-id="${id}" title="Delete Section">🗑</button>
+              <span class="canvas-toolbar-btn" style="color: #9CA3AF;">[${safeType}]</span>
+              <button class="canvas-toolbar-btn btn-action-move-up" data-section-id="${safeSectionId}" title="Move Up">▲</button>
+              <button class="canvas-toolbar-btn btn-action-move-down" data-section-id="${safeSectionId}" title="Move Down">▼</button>
+              <button class="canvas-toolbar-btn btn-action-edit" data-section-id="${safeSectionId}" title="Edit in Inspector">✎ Inspector</button>
+              <button class="canvas-toolbar-btn btn-action-duplicate" data-section-id="${safeSectionId}" title="Duplicate Section">❐</button>
+              <button class="canvas-toolbar-btn btn-delete btn-action-delete" data-section-id="${safeSectionId}" title="Delete Section">🗑</button>
             </div>
             ${renderedBlock}
           </div>
@@ -1548,7 +2181,7 @@
             </div>
 
             <div class="gallery-admin-body">
-              <form id="gallery-batch-upload-form" onsubmit="return false;">
+              <form id="gallery-batch-upload-form">
                 <!-- Drag & Drop Upload Zone -->
                 <div class="events-upload-zone" id="gallery-upload-dropzone" style="margin-bottom: 1rem;">
                   <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="#800000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1658,12 +2291,14 @@
 
       return posts.map(post => {
         const media = (post.mediaItems && post.mediaItems.length) ? post.mediaItems : [{ type: 'image', url: post.imageUrl }];
-        const coverUrl = media[0].url;
+        const coverUrl = sanitizeUrl(media[0].url, { allowRelativeHash: false, allowDataMedia: true, fallback: 'ishmt-logo.jpg' });
         const totalSlides = media.length;
         const videoCount = media.filter(m => m.type === 'video').length;
+        const stats = SiteStore.getGalleryPostStats(post);
+        const safePostId = this.escapeHtml(post.id);
 
         return `
-          <tr data-post-id="${post.id}">
+          <tr data-post-id="${safePostId}">
             <td>
               <div style="width: 50px; height: 50px; border-radius: 6px; overflow: hidden; background: #000;">
                 <img src="${this.escapeHtml(coverUrl)}" alt="thumb" style="width: 100%; height: 100%; object-fit: cover;" draggable="false" />
@@ -1686,14 +2321,14 @@
                 <div style="font-size: 0.72rem; color: #800000; margin-top: 3px;">${this.escapeHtml(post.hashtags.join(' '))}</div>
               ` : ''}
             </td>
-            <td style="text-align: center; font-weight: 700; color: #111827;">${post.likes || 0}</td>
-            <td style="text-align: center; font-weight: 700; color: #111827;">${(post.comments && post.comments.length) || 0}</td>
+            <td style="text-align: center; font-weight: 700; color: #111827;">${stats.likes}</td>
+            <td style="text-align: center; font-weight: 700; color: #111827;">${stats.comments.length}</td>
             <td style="text-align: right;">
               <div style="display: inline-flex; gap: 0.5rem;">
-                <button type="button" class="btn-roster-action gallery-admin-view-btn" data-post-id="${post.id}" title="Preview / Moderate Comments" style="color: #2563EB;">
+                <button type="button" class="btn-roster-action gallery-admin-view-btn" data-post-id="${safePostId}" title="Preview / Moderate Comments" style="color: #2563EB;">
                   💬 Moderate
                 </button>
-                <button type="button" class="btn-roster-action gallery-admin-del-btn" data-post-id="${post.id}" title="Delete Post" style="color: #DC2626;">
+                <button type="button" class="btn-roster-action gallery-admin-del-btn" data-post-id="${safePostId}" title="Delete Post" style="color: #DC2626;">
                   🗑 Delete
                 </button>
               </div>
@@ -1722,13 +2357,15 @@
         <div class="gallery-explore-grid" id="gallery-explore-grid">
           ${posts.map(post => {
             const media = (post.mediaItems && post.mediaItems.length) ? post.mediaItems : [{ type: 'image', url: post.imageUrl }];
-            const coverUrl = media[0].url;
+            const coverUrl = sanitizeUrl(media[0].url, { allowRelativeHash: false, allowDataMedia: true, fallback: 'ishmt-logo.jpg' });
             const isCarousel = media.length > 1;
             const isVideo = media[0].type === 'video' || media.some(m => m.type === 'video');
+            const stats = SiteStore.getGalleryPostStats(post);
+            const safePostId = this.escapeHtml(post.id);
 
             return `
-              <div class="gallery-grid-card select-none" data-post-id="${post.id}" data-category="${this.escapeHtml(post.eventTag || '')}">
-                <div class="image-protection-shield" aria-hidden="true" oncontextmenu="return false;"></div>
+              <div class="gallery-grid-card select-none" data-post-id="${safePostId}" data-category="${this.escapeHtml(post.eventTag || '')}">
+                <div class="image-protection-shield" aria-hidden="true"></div>
                 ${post.eventTag ? `<span class="gallery-grid-tag-chip">${this.escapeHtml(post.eventTag)}</span>` : ''}
 
                 <!-- Carousel Stack Icon / Video Indicator Badge in Top-Right Corner -->
@@ -1743,19 +2380,19 @@
                   </span>
                 ` : '')}
 
-                <img src="${this.escapeHtml(coverUrl)}" alt="${this.escapeHtml(post.title || post.caption || 'ISHMT Chapter Moment')}" class="gallery-grid-thumbnail" draggable="false" oncontextmenu="return false;" loading="lazy" />
+                <img src="${this.escapeHtml(coverUrl)}" alt="${this.escapeHtml(post.title || post.caption || 'ISHMT Chapter Moment')}" class="gallery-grid-thumbnail" draggable="false" loading="lazy" />
                 <div class="gallery-grid-overlay">
                   <div class="gallery-overlay-stat">
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
                       <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
                     </svg>
-                    <span class="gallery-grid-like-val" id="grid-like-val-${post.id}">${post.likes || 0}</span>
+                    <span class="gallery-grid-like-val" id="grid-like-val-${safePostId}">${stats.likes}</span>
                   </div>
                   <div class="gallery-overlay-stat">
                     <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
                       <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                     </svg>
-                    <span class="gallery-grid-comment-val" id="grid-comment-val-${post.id}">${(post.comments && post.comments.length) || 0}</span>
+                    <span class="gallery-grid-comment-val" id="grid-comment-val-${safePostId}">${stats.comments.length}</span>
                   </div>
                 </div>
               </div>
@@ -1779,13 +2416,15 @@
           ${posts.map(post => {
             const media = (post.mediaItems && post.mediaItems.length) ? post.mediaItems : [{ type: 'image', url: post.imageUrl }];
             const totalSlides = media.length;
+            const stats = SiteStore.getGalleryPostStats(post);
+            const safePostId = this.escapeHtml(post.id);
 
             return `
-              <article class="gallery-feed-card" data-post-id="${post.id}" data-category="${this.escapeHtml(post.eventTag || '')}">
+              <article class="gallery-feed-card" data-post-id="${safePostId}" data-category="${this.escapeHtml(post.eventTag || '')}">
                 <!-- Feed Card Header -->
                 <div class="gallery-feed-header">
                   <div class="gallery-feed-author-wrap">
-                    <img src="ishmt-logo.jpg" alt="ISHMT TKMCE" class="gallery-feed-avatar select-none" draggable="false" oncontextmenu="return false;" />
+                    <img src="ishmt-logo.jpg" alt="ISHMT TKMCE" class="gallery-feed-avatar select-none" draggable="false" />
                     <div>
                       <div class="gallery-feed-username">
                         <span>ishmt_tkmce</span>
@@ -1797,49 +2436,49 @@
                 </div>
 
                 <!-- Feed Card Image / Carousel Container -->
-                <div class="gallery-feed-image-wrap select-none" data-feed-img-id="${post.id}" data-feed-slide-index="0" data-total-slides="${totalSlides}">
-                  <div class="image-protection-shield" aria-hidden="true" oncontextmenu="return false;"></div>
-
-                  <!-- Multi-Slide Carousel Container -->
-                  <div class="gallery-carousel-frame feed-carousel-frame" id="feed-slides-frame-${post.id}">
-                    ${media.map((item, idx) => `
+                <div class="gallery-feed-image-wrap select-none" data-feed-img-id="${safePostId}" data-feed-slide-index="0" data-total-slides="${totalSlides}">
+                  <!-- Multi-Slide Carousel Container (shield applied only on image slides so video controls remain usable) -->
+                  <div class="gallery-carousel-frame feed-carousel-frame" id="feed-slides-frame-${safePostId}">
+                    ${media.map((item, idx) => {
+                      const safeMediaUrl = sanitizeUrl(item.url, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
+                      return `
                       <div class="gallery-carousel-slide ${idx === 0 ? 'active' : ''}" data-slide-index="${idx}">
                         ${item.type === 'video' ? `
                           <video 
                             class="gallery-protected-video select-none" 
-                            src="${item.url}" 
+                            src="${this.escapeHtml(safeMediaUrl)}" 
                             controls 
                             controlsList="nodownload" 
                             disablePictureInPicture 
-                            oncontextmenu="return false;" 
                             playsinline
                           ></video>
                         ` : `
                           <img 
-                            src="${this.escapeHtml(item.url)}" 
+                            src="${this.escapeHtml(safeMediaUrl)}" 
                             alt="${this.escapeHtml(post.title || post.caption || 'Slide')}" 
                             class="gallery-feed-img" 
                             draggable="false" 
-                            oncontextmenu="return false;" 
                             loading="lazy" 
                           />
+                          <div class="image-protection-shield" aria-hidden="true"></div>
                         `}
                       </div>
-                    `).join('')}
+                    `;
+                    }).join('')}
                   </div>
 
                   <!-- Navigation Arrows (If > 1 slide) -->
                   ${totalSlides > 1 ? `
-                    <button type="button" class="gallery-carousel-arrow prev feed-arrow-prev" data-post-id="${post.id}" aria-label="Previous slide">&#8249;</button>
-                    <button type="button" class="gallery-carousel-arrow next feed-arrow-next" data-post-id="${post.id}" aria-label="Next slide">&#8250;</button>
-                    <span class="gallery-carousel-counter-pill" id="feed-counter-${post.id}">1 / ${totalSlides}</span>
-                    <div class="gallery-carousel-dots" id="feed-dots-${post.id}">
-                      ${media.map((_, i) => `<span class="gallery-carousel-dot ${i === 0 ? 'active' : ''}" data-post-id="${post.id}" data-slide="${i}"></span>`).join('')}
+                    <button type="button" class="gallery-carousel-arrow prev feed-arrow-prev" data-post-id="${safePostId}" aria-label="Previous slide">&#8249;</button>
+                    <button type="button" class="gallery-carousel-arrow next feed-arrow-next" data-post-id="${safePostId}" aria-label="Next slide">&#8250;</button>
+                    <span class="gallery-carousel-counter-pill" id="feed-counter-${safePostId}">1 / ${totalSlides}</span>
+                    <div class="gallery-carousel-dots" id="feed-dots-${safePostId}">
+                      ${media.map((_, i) => `<span class="gallery-carousel-dot ${i === 0 ? 'active' : ''}" data-post-id="${safePostId}" data-slide="${i}"></span>`).join('')}
                     </div>
                   ` : ''}
 
                   <!-- Floating Heart Burst Overlay -->
-                  <div class="gallery-heart-burst" id="feed-heart-burst-${post.id}">
+                  <div class="gallery-heart-burst" id="feed-heart-burst-${safePostId}">
                     <svg width="84" height="84" viewBox="0 0 24 24" fill="#EF4444" stroke="#EF4444" stroke-width="1.5">
                       <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
                     </svg>
@@ -1848,17 +2487,17 @@
 
                 <!-- Feed Actions Bar -->
                 <div class="gallery-feed-actions">
-                  <button type="button" class="gallery-action-btn feed-like-btn ${post.likedByMe ? 'liked' : ''}" data-post-id="${post.id}" title="Like">
-                    <svg id="feed-like-icon-${post.id}" width="24" height="24" viewBox="0 0 24 24" fill="${post.likedByMe ? '#EF4444' : 'none'}" stroke="${post.likedByMe ? '#EF4444' : 'currentColor'}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <button type="button" class="gallery-action-btn feed-like-btn ${stats.likedByMe ? 'liked' : ''}" data-post-id="${safePostId}" title="Like">
+                    <svg id="feed-like-icon-${safePostId}" width="24" height="24" viewBox="0 0 24 24" fill="${stats.likedByMe ? '#EF4444' : 'none'}" stroke="${stats.likedByMe ? '#EF4444' : 'currentColor'}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"></path>
                     </svg>
                   </button>
-                  <button type="button" class="gallery-action-btn feed-comment-open-btn" data-post-id="${post.id}" title="View all comments">
+                  <button type="button" class="gallery-action-btn feed-comment-open-btn" data-post-id="${safePostId}" title="View all comments">
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
                     </svg>
                   </button>
-                  <button type="button" class="gallery-action-btn feed-share-btn" data-post-id="${post.id}" title="Share post link">
+                  <button type="button" class="gallery-action-btn feed-share-btn" data-post-id="${safePostId}" title="Share post link">
                     <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                       <line x1="22" y1="2" x2="11" y2="13"></line>
                       <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
@@ -1868,8 +2507,8 @@
 
                 <!-- Feed Body (Likes, Caption, Comments) -->
                 <div class="gallery-feed-body">
-                  <div class="gallery-feed-likes" id="feed-likes-${post.id}">
-                    ${post.likes || 0} likes
+                  <div class="gallery-feed-likes" id="feed-likes-${safePostId}">
+                    ${stats.likes} likes
                   </div>
 
                   <div class="gallery-feed-caption">
@@ -1883,21 +2522,21 @@
                   </div>
 
                   <!-- Comments preview -->
-                  ${post.comments && post.comments.length ? `
-                    <button type="button" class="gallery-view-comments-btn feed-comment-open-btn" data-post-id="${post.id}">
-                      View all ${post.comments.length} comments
+                  ${stats.comments.length ? `
+                    <button type="button" class="gallery-view-comments-btn feed-comment-open-btn" data-post-id="${safePostId}">
+                      View all ${stats.comments.length} comments
                     </button>
                     <div class="gallery-comment-row" style="margin-bottom: 0.5rem;">
                       <div class="gallery-comment-content">
-                        <span class="gallery-comment-author">${this.escapeHtml(post.comments[post.comments.length - 1].name)}</span>
-                        <span class="gallery-comment-text">${this.escapeHtml(post.comments[post.comments.length - 1].text)}</span>
+                        <span class="gallery-comment-author">${this.escapeHtml(stats.comments[stats.comments.length - 1].name)}</span>
+                        <span class="gallery-comment-text">${this.escapeHtml(stats.comments[stats.comments.length - 1].text)}</span>
                       </div>
                     </div>
                   ` : ''}
                 </div>
 
                 <!-- Inline Quick Comment Form -->
-                <form class="gallery-inline-comment-form feed-quick-comment-form" data-post-id="${post.id}">
+                <form class="gallery-inline-comment-form feed-quick-comment-form" data-post-id="${safePostId}">
                   <input type="text" class="gallery-inline-comment-input feed-quick-name" placeholder="Your Name" required maxlength="40" style="max-width: 110px;" />
                   <input type="text" class="gallery-inline-comment-input feed-quick-text" placeholder="Add a comment..." required maxlength="240" />
                   <button type="submit" class="gallery-inline-comment-btn">Post</button>
@@ -1912,11 +2551,29 @@
     processAndSanitizeGalleryMedia(file) {
       return new Promise((resolve, reject) => {
         if (!file) return reject(new Error('No file provided.'));
-        const isVideo = file.type.startsWith('video/');
-        const isImage = file.type.startsWith('image/');
+        const fileMime = (file.type || '').toLowerCase();
+        const fileExt = (file.name && file.name.includes('.')) ? file.name.split('.').pop().toLowerCase() : '';
+
+        const ALLOWED_IMAGE_MIMES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+        const ALLOWED_IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'webp'];
+        const ALLOWED_VIDEO_MIMES = ['video/mp4', 'video/webm'];
+        const ALLOWED_VIDEO_EXTS = ['mp4', 'webm'];
+
+        const isVideo = ALLOWED_VIDEO_MIMES.includes(fileMime) && ALLOWED_VIDEO_EXTS.includes(fileExt);
+        const isImage = ALLOWED_IMAGE_MIMES.includes(fileMime) && ALLOWED_IMAGE_EXTS.includes(fileExt);
 
         if (!isImage && !isVideo) {
-          return reject(new Error('Unsupported file type. Please upload images or MP4/WebM videos.'));
+          return reject(new Error('Unsupported file type. Only .jpg, .jpeg, .png, .webp images and .mp4/.webm videos are permitted.'));
+        }
+
+        const MAX_VIDEO_BYTES = 8 * 1024 * 1024;
+        const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+
+        if (isVideo && file.size > MAX_VIDEO_BYTES) {
+          return reject(new Error(`Video "${file.name}" exceeds the 8 MB size cap.`));
+        }
+        if (isImage && file.size > MAX_IMAGE_BYTES) {
+          return reject(new Error(`Image "${file.name}" exceeds the 10 MB size cap.`));
         }
 
         const reader = new FileReader();
@@ -1980,6 +2637,11 @@
         SiteStore.save(blueprint);
       }
 
+      if (gallerySec.dataset.bound === 'true') {
+        return;
+      }
+      gallerySec.dataset.bound = 'true';
+
       let currentView = 'grid'; // 'grid' | 'feed'
       let activeCategory = 'all';
       let searchQuery = '';
@@ -1993,9 +2655,10 @@
       const categoryPills = gallerySec.querySelectorAll('.gallery-category-pill');
       const postsContainer = gallerySec.querySelector('#gallery-posts-container');
 
-      // Shared Post Modal Elements
+      // Shared Post Modal Elements (singleton in index.html)
       const postModal = document.getElementById('gallery-post-modal');
       const modalSlidesWrap = document.getElementById('gallery-modal-slides-wrap');
+      const modalShield = document.getElementById('gallery-modal-shield');
       const modalPrevBtn = document.getElementById('gallery-modal-prev-btn');
       const modalNextBtn = document.getElementById('gallery-modal-next-btn');
       const modalCounterPill = document.getElementById('gallery-modal-counter-pill');
@@ -2015,61 +2678,34 @@
       const modalImgCol = document.getElementById('gallery-modal-img-col');
       const modalFocusCommentBtn = document.getElementById('gallery-modal-focus-comment-btn');
 
-      let modalActiveSlideIndex = 0;
-      let modalActiveMediaList = [];
+      // Shared modal carousel state stored on postModal so single bound listener never goes stale
+      if (postModal && !postModal._galleryState) {
+        postModal._galleryState = { slideIndex: 0, mediaList: [] };
+      }
 
-      // Helper: Filter Posts
-      const getFilteredPosts = () => {
-        const bp = SiteStore.get();
-        const allPosts = (bp.galleryData && bp.galleryData.posts) || DEFAULT_GALLERY_DATA.posts;
-        return allPosts.filter(post => {
-          // Category filter
-          if (activeCategory !== 'all' && post.eventTag !== activeCategory) {
-            return false;
-          }
-          // Search query
-          if (searchQuery.trim()) {
-            const q = searchQuery.toLowerCase().trim();
-            const titleMatch = (post.title || '').toLowerCase().includes(q);
-            const captionMatch = (post.caption || '').toLowerCase().includes(q);
-            const tagMatch = (post.eventTag || '').toLowerCase().includes(q);
-            const hashtagMatch = (post.hashtags || []).some(h => h.toLowerCase().includes(q));
-            if (!titleMatch && !captionMatch && !tagMatch && !hashtagMatch) {
-              return false;
-            }
-          }
-          return true;
-        });
-      };
-
-      // Helper: Render Active View
-      const renderPosts = () => {
-        const filtered = getFilteredPosts();
-        if (currentView === 'grid') {
-          postsContainer.innerHTML = PublicRenderer.generateGalleryExploreGridHtml(filtered);
-        } else {
-          postsContainer.innerHTML = PublicRenderer.generateGalleryFeedHtml(filtered);
-        }
-        bindPostEventHandlers();
-      };
-
-      // Helper: Render Single Slide inside Modal Carousel
       const renderModalSlide = (targetIdx) => {
-        if (!modalActiveMediaList.length) return;
-        const total = modalActiveMediaList.length;
-        modalActiveSlideIndex = (targetIdx + total) % total;
-        const currentItem = modalActiveMediaList[modalActiveSlideIndex];
+        if (!postModal || !postModal._galleryState) return;
+        const state = postModal._galleryState;
+        if (!state.mediaList.length) return;
+        const total = state.mediaList.length;
+        state.slideIndex = (targetIdx + total) % total;
+        const currentItem = state.mediaList[state.slideIndex];
+
+        // Do NOT put .image-protection-shield over <video> elements so native controls stay usable
+        if (modalShield) {
+          modalShield.style.display = currentItem.type === 'video' ? 'none' : '';
+        }
 
         if (modalSlidesWrap) {
+          const safeMediaUrl = sanitizeUrl(currentItem.url, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
           if (currentItem.type === 'video') {
             modalSlidesWrap.innerHTML = `
               <video 
                 class="gallery-protected-video select-none" 
-                src="${currentItem.url}" 
+                src="${PublicRenderer.escapeHtml(safeMediaUrl)}" 
                 controls 
                 controlsList="nodownload" 
                 disablePictureInPicture 
-                oncontextmenu="return false;" 
                 playsinline
               ></video>
             `;
@@ -2078,26 +2714,23 @@
               <img 
                 id="gallery-modal-full-img" 
                 class="gallery-modal-full-img select-none" 
-                src="${currentItem.url}" 
+                src="${PublicRenderer.escapeHtml(safeMediaUrl)}" 
                 alt="ISHMT Gallery Media" 
                 draggable="false" 
-                oncontextmenu="return false;" 
               />
             `;
           }
         }
 
-        // Counter Pill
         if (modalCounterPill) {
           if (total > 1) {
             modalCounterPill.style.display = 'block';
-            modalCounterPill.textContent = `${modalActiveSlideIndex + 1} / ${total}`;
+            modalCounterPill.textContent = `${state.slideIndex + 1} / ${total}`;
           } else {
             modalCounterPill.style.display = 'none';
           }
         }
 
-        // Navigation Arrows
         if (modalPrevBtn && modalNextBtn) {
           if (total > 1) {
             modalPrevBtn.style.display = 'flex';
@@ -2108,12 +2741,11 @@
           }
         }
 
-        // Dots
         if (modalDots) {
           if (total > 1) {
             modalDots.style.display = 'flex';
-            modalDots.innerHTML = modalActiveMediaList.map((_, i) => `
-              <span class="gallery-carousel-dot ${i === modalActiveSlideIndex ? 'active' : ''}" data-modal-goto="${i}"></span>
+            modalDots.innerHTML = state.mediaList.map((_, i) => `
+              <span class="gallery-carousel-dot ${i === state.slideIndex ? 'active' : ''}" data-modal-goto="${i}"></span>
             `).join('');
           } else {
             modalDots.style.display = 'none';
@@ -2121,23 +2753,40 @@
         }
       };
 
-      // Helper: Open Modal for a Post
+      const updateModalLikeState = (stats) => {
+        if (!stats) return;
+        if (modalLikesCount) {
+          modalLikesCount.textContent = `${stats.likes} likes`;
+        }
+        if (modalLikeBtn && modalLikeIcon) {
+          if (stats.likedByMe) {
+            modalLikeBtn.classList.add('liked');
+            modalLikeIcon.setAttribute('fill', '#EF4444');
+            modalLikeIcon.setAttribute('stroke', '#EF4444');
+          } else {
+            modalLikeBtn.classList.remove('liked');
+            modalLikeIcon.setAttribute('fill', 'none');
+            modalLikeIcon.setAttribute('stroke', 'currentColor');
+          }
+        }
+      };
+
       const openModal = (postId) => {
         if (!postModal) return;
         const bp = SiteStore.get();
         const post = (bp.galleryData && bp.galleryData.posts || []).find(p => p.id === postId);
         if (!post) return;
 
+        const stats = SiteStore.getGalleryPostStats(post);
         postModal.setAttribute('data-current-post-id', postId);
-        modalActiveMediaList = (post.mediaItems && post.mediaItems.length) ? post.mediaItems : [{ type: 'image', url: post.imageUrl }];
-        modalActiveSlideIndex = 0;
+        postModal._galleryState.mediaList = (post.mediaItems && post.mediaItems.length) ? post.mediaItems : [{ type: 'image', url: post.imageUrl }];
+        postModal._galleryState.slideIndex = 0;
 
         renderModalSlide(0);
 
         if (modalTagBadge) modalTagBadge.textContent = post.eventTag || 'Chapter Activity';
         if (modalDate) modalDate.textContent = post.date || '';
 
-        // Render Comments List
         if (modalCommentsList) {
           let commentsHtml = `
             <!-- Admin Caption & Tags at Top -->
@@ -2156,9 +2805,9 @@
             </div>
           `;
 
-          if (post.comments && post.comments.length) {
-            commentsHtml += post.comments.map(c => `
-              <div class="gallery-comment-row" data-comment-id="${c.id}">
+          if (stats.comments && stats.comments.length) {
+            commentsHtml += stats.comments.map(c => `
+              <div class="gallery-comment-row" data-comment-id="${PublicRenderer.escapeHtml(c.id)}">
                 <div class="gallery-comment-avatar" style="background: #4B5563;">
                   ${PublicRenderer.escapeHtml((c.name || 'U').charAt(0).toUpperCase())}
                 </div>
@@ -2181,14 +2830,11 @@
           modalCommentsList.scrollTop = 0;
         }
 
-        // Like Button State
-        updateModalLikeState(post);
+        updateModalLikeState(stats);
 
-        // Show Modal
         postModal.style.display = 'flex';
         requestAnimationFrame(() => postModal.classList.add('open'));
 
-        // Update URL deep link (?post=id)
         try {
           const url = new URL(window.location);
           url.searchParams.set('post', postId);
@@ -2196,49 +2842,6 @@
         } catch (_) {}
       };
 
-      // Modal Carousel Navigation Handlers
-      if (modalPrevBtn) {
-        modalPrevBtn.onclick = (e) => {
-          e.stopPropagation();
-          renderModalSlide(modalActiveSlideIndex - 1);
-        };
-      }
-      if (modalNextBtn) {
-        modalNextBtn.onclick = (e) => {
-          e.stopPropagation();
-          renderModalSlide(modalActiveSlideIndex + 1);
-        };
-      }
-      if (modalDots) {
-        modalDots.onclick = (e) => {
-          const dot = e.target.closest('[data-modal-goto]');
-          if (!dot) return;
-          e.stopPropagation();
-          const targetSlide = parseInt(dot.getAttribute('data-modal-goto'), 10);
-          renderModalSlide(targetSlide);
-        };
-      }
-
-      // Helper: Update Modal Like State
-      const updateModalLikeState = (post) => {
-        if (!post) return;
-        if (modalLikesCount) {
-          modalLikesCount.textContent = `${post.likes || 0} likes`;
-        }
-        if (modalLikeBtn && modalLikeIcon) {
-          if (post.likedByMe) {
-            modalLikeBtn.classList.add('liked');
-            modalLikeIcon.setAttribute('fill', '#EF4444');
-            modalLikeIcon.setAttribute('stroke', '#EF4444');
-          } else {
-            modalLikeBtn.classList.remove('liked');
-            modalLikeIcon.setAttribute('fill', 'none');
-            modalLikeIcon.setAttribute('stroke', 'currentColor');
-          }
-        }
-      };
-
-      // Helper: Close Modal
       const closeModal = () => {
         if (!postModal) return;
         postModal.classList.remove('open');
@@ -2247,7 +2850,6 @@
           if (modalSlidesWrap) modalSlidesWrap.innerHTML = '';
         }, 200);
 
-        // Clear ?post= from URL
         try {
           const url = new URL(window.location);
           url.searchParams.delete('post');
@@ -2255,46 +2857,27 @@
         } catch (_) {}
       };
 
-      // Helper: Toggle Like on a Post (applies to carousel as a whole)
       const toggleLike = (postId, forceHeart = false) => {
-        const bp = SiteStore.get();
-        if (!bp.galleryData) bp.galleryData = deepClone(DEFAULT_GALLERY_DATA);
-        const post = (bp.galleryData.posts || []).find(p => p.id === postId);
-        if (!post) return;
+        const stats = SiteStore.toggleGalleryLike(postId, forceHeart);
+        if (!stats) return;
 
-        if (forceHeart) {
-          if (!post.likedByMe) {
-            post.likedByMe = true;
-            post.likes = (post.likes || 0) + 1;
-          }
-        } else {
-          if (post.likedByMe) {
-            post.likedByMe = false;
-            post.likes = Math.max(0, (post.likes || 1) - 1);
-          } else {
-            post.likedByMe = true;
-            post.likes = (post.likes || 0) + 1;
-          }
-        }
-
-        SiteStore.save(bp);
-
-        // Update Modal if open
         if (postModal && postModal.getAttribute('data-current-post-id') === postId) {
-          updateModalLikeState(post);
+          updateModalLikeState(stats);
         }
 
-        // Update Grid Item if exists
         const gridLikeVal = document.getElementById(`grid-like-val-${postId}`);
-        if (gridLikeVal) gridLikeVal.textContent = post.likes || 0;
+        if (gridLikeVal) gridLikeVal.textContent = stats.likes;
 
-        // Update Feed Item if exists
         const feedLikes = document.getElementById(`feed-likes-${postId}`);
-        if (feedLikes) feedLikes.textContent = `${post.likes || 0} likes`;
+        if (feedLikes) feedLikes.textContent = `${stats.likes} likes`;
+
+        const activeGallerySec = document.getElementById('academic-gallery-section');
         const feedLikeIcon = document.getElementById(`feed-like-icon-${postId}`);
-        const feedLikeBtn = gallerySec.querySelector(`.feed-like-btn[data-post-id="${postId}"]`);
+        const feedLikeBtn = activeGallerySec
+          ? activeGallerySec.querySelector(`.feed-like-btn[data-post-id="${postId}"]`)
+          : null;
         if (feedLikeBtn && feedLikeIcon) {
-          if (post.likedByMe) {
+          if (stats.likedByMe) {
             feedLikeBtn.classList.add('liked');
             feedLikeIcon.setAttribute('fill', '#EF4444');
             feedLikeIcon.setAttribute('stroke', '#EF4444');
@@ -2306,16 +2889,26 @@
         }
       };
 
-      // Helper: Trigger Floating Heart Burst
       const triggerHeartBurst = (containerEl, burstEl) => {
         if (!burstEl) return;
         burstEl.classList.remove('animate');
-        void burstEl.offsetWidth; // force reflow
+        void burstEl.offsetWidth;
         burstEl.classList.add('animate');
         setTimeout(() => burstEl.classList.remove('animate'), 900);
       };
 
-      // Helper: Share Post
+      const copyShareUrl = (url) => {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url).then(() => {
+            App.showToast('Post link copied to clipboard!');
+          }).catch(() => {
+            App.showToast('Share Link: ' + url);
+          });
+        } else {
+          App.showToast('Share Link: ' + url);
+        }
+      };
+
       const sharePost = (postId) => {
         const bp = SiteStore.get();
         const post = (bp.galleryData && bp.galleryData.posts || []).find(p => p.id === postId);
@@ -2337,164 +2930,14 @@
         }
       };
 
-      const copyShareUrl = (url) => {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(url).then(() => {
-            App.showToast('Post link copied to clipboard!');
-          }).catch(() => {
-            App.showToast('Share Link: ' + url);
-          });
-        } else {
-          App.showToast('Share Link: ' + url);
-        }
-      };
-
-      // Helper: Bind Dynamic Event Handlers in Posts Container
-      const bindPostEventHandlers = () => {
-        // Grid Card Clicks
-        const gridCards = postsContainer.querySelectorAll('.gallery-grid-card');
-        gridCards.forEach(card => {
-          card.addEventListener('click', (e) => {
-            const postId = card.getAttribute('data-post-id');
-            if (postId) openModal(postId);
-          });
-        });
-
-        // Feed Double-Click Heart
-        const feedImgWraps = postsContainer.querySelectorAll('.gallery-feed-image-wrap');
-        feedImgWraps.forEach(wrap => {
-          let lastTap = 0;
-          const postId = wrap.getAttribute('data-feed-img-id');
-          const heartBurst = wrap.querySelector('.gallery-heart-burst');
-
-          // Double Click on Desktop
-          wrap.addEventListener('dblclick', (e) => {
-            e.preventDefault();
-            triggerHeartBurst(wrap, heartBurst);
-            toggleLike(postId, true);
-          });
-
-          // Double Tap on Mobile Touch
-          wrap.addEventListener('touchend', (e) => {
-            const currentTime = new Date().getTime();
-            const tapLength = currentTime - lastTap;
-            if (tapLength < 300 && tapLength > 0) {
-              e.preventDefault();
-              triggerHeartBurst(wrap, heartBurst);
-              toggleLike(postId, true);
-            }
-            lastTap = currentTime;
-          });
-        });
-
-        // Feed Carousel Navigation (Arrows & Dots)
-        const feedPrevBtns = postsContainer.querySelectorAll('.feed-arrow-prev');
-        feedPrevBtns.forEach(btn => {
-          btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const postId = btn.getAttribute('data-post-id');
-            stepFeedSlide(postId, -1);
-          });
-        });
-
-        const feedNextBtns = postsContainer.querySelectorAll('.feed-arrow-next');
-        feedNextBtns.forEach(btn => {
-          btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const postId = btn.getAttribute('data-post-id');
-            stepFeedSlide(postId, 1);
-          });
-        });
-
-        const stepFeedSlide = (postId, direction) => {
-          const wrap = postsContainer.querySelector(`.gallery-feed-image-wrap[data-feed-img-id="${postId}"]`);
-          if (!wrap) return;
-          const total = parseInt(wrap.getAttribute('data-total-slides') || '1', 10);
-          let current = parseInt(wrap.getAttribute('data-feed-slide-index') || '0', 10);
-          const next = (current + direction + total) % total;
-
-          wrap.setAttribute('data-feed-slide-index', next);
-          const slides = wrap.querySelectorAll('.gallery-carousel-slide');
-          slides.forEach((sl, idx) => {
-            if (idx === next) sl.classList.add('active');
-            else sl.classList.remove('active');
-          });
-
-          const counter = wrap.querySelector(`#feed-counter-${postId}`);
-          if (counter) counter.textContent = `${next + 1} / ${total}`;
-
-          const dots = wrap.querySelectorAll('.gallery-carousel-dot');
-          dots.forEach((d, idx) => {
-            if (idx === next) d.classList.add('active');
-            else d.classList.remove('active');
-          });
-        };
-
-        // Feed Action Buttons
-        const feedLikeBtns = postsContainer.querySelectorAll('.feed-like-btn');
-        feedLikeBtns.forEach(btn => {
-          btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const postId = btn.getAttribute('data-post-id');
-            if (postId) toggleLike(postId);
-          });
-        });
-
-        const feedCommentOpenBtns = postsContainer.querySelectorAll('.feed-comment-open-btn');
-        feedCommentOpenBtns.forEach(btn => {
-          btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const postId = btn.getAttribute('data-post-id');
-            if (postId) openModal(postId);
-          });
-        });
-
-        const feedShareBtns = postsContainer.querySelectorAll('.feed-share-btn');
-        feedShareBtns.forEach(btn => {
-          btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const postId = btn.getAttribute('data-post-id');
-            if (postId) sharePost(postId);
-          });
-        });
-
-        // Feed Inline Quick Comment Forms
-        const feedCommentForms = postsContainer.querySelectorAll('.feed-quick-comment-form');
-        feedCommentForms.forEach(form => {
-          form.addEventListener('submit', (e) => {
-            e.preventDefault();
-            const postId = form.getAttribute('data-post-id');
-            const nameInput = form.querySelector('.feed-quick-name');
-            const textInput = form.querySelector('.feed-quick-text');
-            const name = (nameInput && nameInput.value.trim()) || 'Visitor';
-            const text = (textInput && textInput.value.trim()) || '';
-
-            if (!text) return;
-            addCommentToPost(postId, name, text);
-            form.reset();
-            App.showToast('Comment posted!');
-          });
-        });
-      };
-
-      // Helper: Append Comment to Store
       const addCommentToPost = (postId, name, text) => {
+        const newComment = SiteStore.postGalleryComment(postId, name, text);
+        if (!newComment) return;
+
         const bp = SiteStore.get();
-        if (!bp.galleryData) bp.galleryData = deepClone(DEFAULT_GALLERY_DATA);
-        const post = (bp.galleryData.posts || []).find(p => p.id === postId);
-        if (!post) return;
+        const post = (bp.galleryData && bp.galleryData.posts || []).find(p => p.id === postId);
+        const stats = post ? SiteStore.getGalleryPostStats(post) : { comments: [newComment] };
 
-        if (!post.comments) post.comments = [];
-        const newComment = {
-          id: 'c-' + Date.now(),
-          name: name.slice(0, 40),
-          text: text.slice(0, 240),
-          timestamp: 'Just now'
-        };
-        post.comments.push(newComment);
-        SiteStore.save(bp);
-
-        // Update Modal if open
         if (postModal && postModal.getAttribute('data-current-post-id') === postId && modalCommentsList) {
           const noMsg = modalCommentsList.querySelector('#gallery-no-comments-msg');
           if (noMsg) noMsg.remove();
@@ -2516,10 +2959,174 @@
           modalCommentsList.scrollTop = modalCommentsList.scrollHeight;
         }
 
-        // Update comment counter in grid
         const gridCommentVal = document.getElementById(`grid-comment-val-${postId}`);
-        if (gridCommentVal) gridCommentVal.textContent = post.comments.length;
+        if (gridCommentVal) gridCommentVal.textContent = stats.comments.length;
+
+        const activeGallerySec = document.getElementById('academic-gallery-section');
+        if (activeGallerySec) {
+          const feedCard = activeGallerySec.querySelector(`.gallery-feed-card[data-post-id="${postId}"]`);
+          if (feedCard) {
+            const viewBtn = feedCard.querySelector('.gallery-view-comments-btn');
+            if (viewBtn) viewBtn.textContent = `View all ${stats.comments.length} comments`;
+          }
+        }
       };
+
+      // Helper: Filter Posts
+      const getFilteredPosts = () => {
+        const bp = SiteStore.get();
+        const allPosts = (bp.galleryData && bp.galleryData.posts) || DEFAULT_GALLERY_DATA.posts;
+        return allPosts.filter(post => {
+          if (activeCategory !== 'all' && post.eventTag !== activeCategory) {
+            return false;
+          }
+          if (searchQuery.trim()) {
+            const q = searchQuery.toLowerCase().trim();
+            const titleMatch = (post.title || '').toLowerCase().includes(q);
+            const captionMatch = (post.caption || '').toLowerCase().includes(q);
+            const tagMatch = (post.eventTag || '').toLowerCase().includes(q);
+            const hashtagMatch = (post.hashtags || []).some(h => h.toLowerCase().includes(q));
+            if (!titleMatch && !captionMatch && !tagMatch && !hashtagMatch) {
+              return false;
+            }
+          }
+          return true;
+        });
+      };
+
+      // Helper: Render Active View
+      const renderPosts = () => {
+        const filtered = getFilteredPosts();
+        if (currentView === 'grid') {
+          postsContainer.innerHTML = PublicRenderer.generateGalleryExploreGridHtml(filtered);
+        } else {
+          postsContainer.innerHTML = PublicRenderer.generateGalleryFeedHtml(filtered);
+        }
+      };
+
+      const stepFeedSlide = (postId, direction) => {
+        const wrap = postsContainer.querySelector(`.gallery-feed-image-wrap[data-feed-img-id="${postId}"]`);
+        if (!wrap) return;
+        const total = parseInt(wrap.getAttribute('data-total-slides') || '1', 10);
+        const current = parseInt(wrap.getAttribute('data-feed-slide-index') || '0', 10);
+        const next = (current + direction + total) % total;
+
+        wrap.setAttribute('data-feed-slide-index', next);
+        wrap.querySelectorAll('.gallery-carousel-slide').forEach((sl, idx) => {
+          sl.classList.toggle('active', idx === next);
+        });
+
+        const counter = wrap.querySelector(`#feed-counter-${postId}`);
+        if (counter) counter.textContent = `${next + 1} / ${total}`;
+
+        wrap.querySelectorAll('.gallery-carousel-dot').forEach((d, idx) => {
+          d.classList.toggle('active', idx === next);
+        });
+      };
+
+      // Delegated Event Handlers on #gallery-posts-container (bound once per gallery section render)
+      if (postsContainer && postsContainer.dataset.bound !== 'true') {
+        postsContainer.dataset.bound = 'true';
+
+        postsContainer.addEventListener('click', (e) => {
+          const prevBtn = e.target.closest('.feed-arrow-prev');
+          if (prevBtn) {
+            e.stopPropagation();
+            const postId = prevBtn.getAttribute('data-post-id');
+            if (postId) stepFeedSlide(postId, -1);
+            return;
+          }
+
+          const nextBtn = e.target.closest('.feed-arrow-next');
+          if (nextBtn) {
+            e.stopPropagation();
+            const postId = nextBtn.getAttribute('data-post-id');
+            if (postId) stepFeedSlide(postId, 1);
+            return;
+          }
+
+          const likeBtn = e.target.closest('.feed-like-btn');
+          if (likeBtn) {
+            e.stopPropagation();
+            const postId = likeBtn.getAttribute('data-post-id');
+            if (postId) toggleLike(postId);
+            return;
+          }
+
+          const commentBtn = e.target.closest('.feed-comment-open-btn');
+          if (commentBtn) {
+            e.stopPropagation();
+            const postId = commentBtn.getAttribute('data-post-id');
+            if (postId) openModal(postId);
+            return;
+          }
+
+          const shareBtn = e.target.closest('.feed-share-btn');
+          if (shareBtn) {
+            e.stopPropagation();
+            const postId = shareBtn.getAttribute('data-post-id');
+            if (postId) sharePost(postId);
+            return;
+          }
+
+          const gridCard = e.target.closest('.gallery-grid-card');
+          if (gridCard) {
+            const postId = gridCard.getAttribute('data-post-id');
+            if (postId) openModal(postId);
+          }
+        });
+
+        postsContainer.addEventListener('dblclick', (e) => {
+          if (e.target.closest('video, .gallery-carousel-arrow, .gallery-carousel-dot')) return;
+          const wrap = e.target.closest('.gallery-feed-image-wrap');
+          if (!wrap) return;
+          e.preventDefault();
+          const postId = wrap.getAttribute('data-feed-img-id');
+          const heartBurst = wrap.querySelector('.gallery-heart-burst');
+          triggerHeartBurst(wrap, heartBurst);
+          if (postId) toggleLike(postId, true);
+        });
+
+        postsContainer.addEventListener('touchend', (e) => {
+          if (e.target.closest('video, .gallery-carousel-arrow, .gallery-carousel-dot')) return;
+          const wrap = e.target.closest('.gallery-feed-image-wrap');
+          if (!wrap) return;
+          const currentTime = Date.now();
+          const lastTap = wrap._lastTap || 0;
+          const tapLength = currentTime - lastTap;
+          if (tapLength < 300 && tapLength > 0) {
+            e.preventDefault();
+            const postId = wrap.getAttribute('data-feed-img-id');
+            const heartBurst = wrap.querySelector('.gallery-heart-burst');
+            triggerHeartBurst(wrap, heartBurst);
+            if (postId) toggleLike(postId, true);
+          }
+          wrap._lastTap = currentTime;
+        });
+
+        postsContainer.addEventListener('submit', (e) => {
+          const form = e.target.closest('.feed-quick-comment-form');
+          if (!form) return;
+          e.preventDefault();
+          const postId = form.getAttribute('data-post-id');
+          const nameInput = form.querySelector('.feed-quick-name');
+          const textInput = form.querySelector('.feed-quick-text');
+          const name = (nameInput && nameInput.value.trim()) || 'Visitor';
+          const text = (textInput && textInput.value.trim()) || '';
+
+          if (!text) return;
+          addCommentToPost(postId, name, text);
+          form.reset();
+          App.showToast('Comment posted!');
+        });
+      }
+
+      // Anti-right-click delegation for gallery images/avatars/shields
+      gallerySec.addEventListener('contextmenu', (e) => {
+        if (e.target.closest('.image-protection-shield, .gallery-grid-thumbnail, .gallery-feed-avatar, .gallery-feed-img, .gallery-protected-video')) {
+          e.preventDefault();
+        }
+      });
 
       // View Switcher Handlers
       if (gridBtn && feedBtn) {
@@ -2569,22 +3176,66 @@
         });
       });
 
-      // Modal Global Handlers
-      if (postModal) {
-        // Close Button
+      // Modal Global Handlers (Bound ONCE on persistent #gallery-post-modal & document)
+      if (postModal && postModal.dataset.bound !== 'true') {
+        postModal.dataset.bound = 'true';
+
+        // Stop click propagation on modal card (replaces inline onclick in index.html)
+        const modalCard = postModal.querySelector('.gallery-split-modal-card');
+        if (modalCard) {
+          modalCard.addEventListener('click', (e) => e.stopPropagation());
+        }
+
+        // Prevent contextmenu on shield & modal image/slides (replaces inline oncontextmenu in index.html)
+        if (modalShield) {
+          modalShield.addEventListener('contextmenu', (e) => e.preventDefault());
+        }
+        const initialModalImg = document.getElementById('gallery-modal-full-img');
+        if (initialModalImg) {
+          initialModalImg.addEventListener('contextmenu', (e) => e.preventDefault());
+        }
+        if (modalSlidesWrap) {
+          modalSlidesWrap.addEventListener('contextmenu', (e) => {
+            if (e.target.closest('#gallery-modal-full-img, .gallery-modal-full-img, .gallery-protected-video')) {
+              e.preventDefault();
+            }
+          });
+        }
+
+        if (modalPrevBtn) {
+          modalPrevBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            renderModalSlide(postModal._galleryState.slideIndex - 1);
+          });
+        }
+        if (modalNextBtn) {
+          modalNextBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            renderModalSlide(postModal._galleryState.slideIndex + 1);
+          });
+        }
+        if (modalDots) {
+          modalDots.addEventListener('click', (e) => {
+            const dot = e.target.closest('[data-modal-goto]');
+            if (!dot) return;
+            e.stopPropagation();
+            const targetSlide = parseInt(dot.getAttribute('data-modal-goto'), 10);
+            renderModalSlide(targetSlide);
+          });
+        }
+
         if (modalCloseBtn) {
           modalCloseBtn.addEventListener('click', closeModal);
         }
 
-        // Backdrop Click Closes Modal
         postModal.addEventListener('click', (e) => {
           if (e.target === postModal) closeModal();
         });
 
-        // Double-Click Heart on Left Modal Image Column
         if (modalImgCol && modalHeartBurst) {
           let lastModalTap = 0;
           modalImgCol.addEventListener('dblclick', (e) => {
+            if (e.target.closest('video, .gallery-carousel-arrow, .gallery-carousel-dot')) return;
             e.preventDefault();
             const postId = postModal.getAttribute('data-current-post-id');
             if (postId) {
@@ -2594,7 +3245,8 @@
           });
 
           modalImgCol.addEventListener('touchend', (e) => {
-            const curTime = new Date().getTime();
+            if (e.target.closest('video, .gallery-carousel-arrow, .gallery-carousel-dot')) return;
+            const curTime = Date.now();
             const tapGap = curTime - lastModalTap;
             if (tapGap < 300 && tapGap > 0) {
               e.preventDefault();
@@ -2608,7 +3260,6 @@
           });
         }
 
-        // Modal Swipe Gestures on Mobile
         if (modalImgCol) {
           let touchStartX = 0;
           modalImgCol.addEventListener('touchstart', (e) => {
@@ -2622,17 +3273,14 @@
               const touchEndX = e.changedTouches[0].clientX;
               const diffX = touchEndX - touchStartX;
               if (diffX > 50) {
-                // Swipe Right -> Prev
-                renderModalSlide(modalActiveSlideIndex - 1);
+                renderModalSlide(postModal._galleryState.slideIndex - 1);
               } else if (diffX < -50) {
-                // Swipe Left -> Next
-                renderModalSlide(modalActiveSlideIndex + 1);
+                renderModalSlide(postModal._galleryState.slideIndex + 1);
               }
             }
           }, { passive: true });
         }
 
-        // Modal Like Button
         if (modalLikeBtn) {
           modalLikeBtn.addEventListener('click', () => {
             const postId = postModal.getAttribute('data-current-post-id');
@@ -2640,14 +3288,12 @@
           });
         }
 
-        // Modal Focus Comment Button
         if (modalFocusCommentBtn && modalTextInput) {
           modalFocusCommentBtn.addEventListener('click', () => {
             modalTextInput.focus();
           });
         }
 
-        // Modal Share Button
         if (modalShareBtn) {
           modalShareBtn.addEventListener('click', () => {
             const postId = postModal.getAttribute('data-current-post-id');
@@ -2655,7 +3301,6 @@
           });
         }
 
-        // Modal Comment Form Submit
         if (modalCommentForm) {
           modalCommentForm.addEventListener('submit', (e) => {
             e.preventDefault();
@@ -2670,16 +3315,12 @@
           });
         }
 
-        // Escape Key Closes Modal
         document.addEventListener('keydown', (e) => {
           if (e.key === 'Escape' && postModal.classList.contains('open')) {
             closeModal();
           }
         });
       }
-
-      // Initial binding of event handlers
-      bindPostEventHandlers();
 
       // Deep link support: Check URL for ?post=[id] (both in window.location.search and hash query)
       try {
@@ -2700,6 +3341,11 @@
       // =========================================================================
       const adminPanel = gallerySec.querySelector('#gallery-admin-panel');
       if (adminPanel) {
+        const batchUploadForm = adminPanel.querySelector('#gallery-batch-upload-form');
+        if (batchUploadForm) {
+          batchUploadForm.addEventListener('submit', (e) => e.preventDefault());
+        }
+
         const dropzone = adminPanel.querySelector('#gallery-upload-dropzone');
         const fileInput = adminPanel.querySelector('#gallery-file-input');
         const previewsContainer = adminPanel.querySelector('#gallery-batch-previews-container');
@@ -2713,6 +3359,7 @@
 
         if (dropzone && fileInput) {
           dropzone.addEventListener('click', () => {
+            if (!AuthService.isAuthenticated()) return;
             if (stagedGalleryMedia.length >= 10) {
               alert('Maximum 10 media items reached for this single carousel post.');
               return;
@@ -2732,12 +3379,14 @@
           dropzone.addEventListener('drop', (e) => {
             e.preventDefault();
             dropzone.classList.remove('dragover');
+            if (!AuthService.isAuthenticated()) return;
             if (e.dataTransfer.files && e.dataTransfer.files.length) {
               handleCarouselFiles(Array.from(e.dataTransfer.files));
             }
           });
 
           fileInput.addEventListener('change', () => {
+            if (!AuthService.isAuthenticated()) return;
             if (fileInput.files && fileInput.files.length) {
               handleCarouselFiles(Array.from(fileInput.files));
             }
@@ -2745,6 +3394,7 @@
         }
 
         const handleCarouselFiles = async (files) => {
+          if (!AuthService.isAuthenticated()) return;
           if (!uploadStatus) return;
           const remainingSlots = 10 - stagedGalleryMedia.length;
           if (remainingSlots <= 0) {
@@ -2770,6 +3420,7 @@
               });
             } catch (err) {
               console.warn('Media upload error:', err);
+              App.showToast(err && err.message ? err.message : 'Unsupported or oversized file skipped.');
             }
           }
 
@@ -2788,13 +3439,15 @@
           }
 
           previewsContainer.style.display = 'grid';
-          previewsContainer.innerHTML = stagedGalleryMedia.map((item, idx) => `
+          previewsContainer.innerHTML = stagedGalleryMedia.map((item, idx) => {
+            const safeUrl = sanitizeUrl(item.url, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
+            return `
             <div class="admin-carousel-item ${idx === 0 ? 'is-cover' : ''}" data-index="${idx}">
               ${item.type === 'video' ? `
-                <video class="admin-carousel-thumb" src="${item.url}" muted></video>
+                <video class="admin-carousel-thumb" src="${PublicRenderer.escapeHtml(safeUrl)}" muted></video>
                 <span class="gallery-carousel-badge" style="position: absolute; top: 4px; left: 4px; font-size: 0.62rem; padding: 0.1rem 0.35rem;">🎥 Video</span>
               ` : `
-                <img src="${item.url}" alt="slide ${idx + 1}" class="admin-carousel-thumb" />
+                <img src="${PublicRenderer.escapeHtml(safeUrl)}" alt="slide ${idx + 1}" class="admin-carousel-thumb" />
               `}
               <span class="admin-carousel-order-badge">
                 ${idx === 0 ? '★ Slide 1 (Cover)' : `Slide ${idx + 1}`}
@@ -2805,9 +3458,9 @@
                 <button type="button" class="admin-carousel-action-btn action-remove" data-remove-idx="${idx}" title="Remove slide">&times;</button>
               </div>
             </div>
-          `).join('');
+          `;
+          }).join('');
 
-          // Bind reorder & remove handlers
           previewsContainer.querySelectorAll('.action-remove').forEach(btn => {
             btn.addEventListener('click', (e) => {
               e.stopPropagation();
@@ -2847,6 +3500,8 @@
         // Submit Form: Group ALL staged media into ONE single post
         if (submitBatchBtn) {
           submitBatchBtn.addEventListener('click', () => {
+            if (!AuthService.isAuthenticated()) return;
+
             const caption = (newCaptionInput && newCaptionInput.value.trim()) || '';
             const tag = (newTagSelect && newTagSelect.value) || 'Workshops';
             const dateStr = (newDateInput && newDateInput.value.trim()) || 'October 2026';
@@ -2862,7 +3517,6 @@
               return;
             }
 
-            // Parse hashtags
             const hashtags = rawHashtags
               .split(/[\s,]+/)
               .filter(Boolean)
@@ -2872,7 +3526,6 @@
             if (!bp.galleryData) bp.galleryData = deepClone(DEFAULT_GALLERY_DATA);
             if (!bp.galleryData.posts) bp.galleryData.posts = [];
 
-            // Create ONE single gallery post containing all 1 to 10 media slides
             const newPost = {
               id: 'post-' + Date.now() + '-' + Math.random().toString(36).substr(2, 4),
               title: caption.slice(0, 80),
@@ -2887,7 +3540,6 @@
               })),
               date: dateStr,
               likes: 0,
-              likedByMe: false,
               comments: []
             };
 
@@ -2895,20 +3547,19 @@
             SiteStore.save(bp);
             App.showToast(`Published 1 single carousel post with ${stagedGalleryMedia.length} slide(s)!`);
 
-            // Reset form
             stagedGalleryMedia = [];
             renderCarouselThumbnails();
             if (newCaptionInput) newCaptionInput.value = '';
             if (uploadStatus) uploadStatus.textContent = '';
             if (fileInput) fileInput.value = '';
 
-            // Refresh UI
             PublicRenderer.refreshGallerySection(contentEl);
           });
         }
 
         // Moderation Table Delegated Actions (Moderate / Delete)
         adminPanel.addEventListener('click', (e) => {
+          if (!AuthService.isAuthenticated()) return;
           const viewBtn = e.target.closest('.gallery-admin-view-btn');
           const delBtn = e.target.closest('.gallery-admin-del-btn');
 
@@ -2929,12 +3580,12 @@
 
               const deletedPost = bp.galleryData.posts[postIndex];
 
-              // Delete immediately without any blocking confirm() popup
               bp.galleryData.posts.splice(postIndex, 1);
               SiteStore.save(bp);
               PublicRenderer.refreshGallerySection(contentEl);
 
               const undoRestore = () => {
+                if (!AuthService.isAuthenticated()) return;
                 const curBp = SiteStore.get();
                 if (!curBp.galleryData) curBp.galleryData = deepClone(DEFAULT_GALLERY_DATA);
                 if (!Array.isArray(curBp.galleryData.posts)) curBp.galleryData.posts = [];
@@ -2960,7 +3611,6 @@
       const bp = SiteStore.get();
       const posts = (bp.galleryData && bp.galleryData.posts) || DEFAULT_GALLERY_DATA.posts;
 
-      // Update Moderation Table
       const tbody = contentEl.querySelector('#gallery-moderation-tbody');
       if (tbody) {
         tbody.innerHTML = this.generateGalleryModerationRowsHtml(posts);
@@ -2968,7 +3618,6 @@
       const countEl = contentEl.querySelector('#gallery-admin-count');
       if (countEl) countEl.textContent = posts.length;
 
-      // Update Posts Container
       const postsContainer = contentEl.querySelector('#gallery-posts-container');
       const activeViewBtn = contentEl.querySelector('.gallery-view-btn.active');
       const currentView = (activeViewBtn && activeViewBtn.getAttribute('data-view')) || 'grid';
@@ -2980,9 +3629,6 @@
           postsContainer.innerHTML = this.generateGalleryFeedHtml(posts);
         }
       }
-
-      // Re-init interactivity
-      this.initAcademicGalleryInteractivity(contentEl);
     },
 
     generateHomeAnnouncementBarHtml() {
@@ -3083,15 +3729,16 @@
             headlineEl.style.opacity = '0';
             headlineEl.style.transform = 'translateY(-4px)';
             setTimeout(() => {
-              headlineEl.innerHTML = `Upcoming <strong>${PublicRenderer.escapeHtml(category)}</strong>: <strong>${PublicRenderer.escapeHtml(evt.title)}</strong> &mdash; Last Date to Register: <span class="announcement-deadline-tag">${PublicRenderer.escapeHtml(deadlineStr)}</span>`;
+              headlineEl.innerHTML = `Upcoming <strong>${PublicRenderer.escapeHtml(category)}</strong>: <strong>${PublicRenderer.escapeHtml(evt.title)}</strong> &mdash; Last Date to Register: <span class="announcement-deadline-tag">${deadlineStr}</span>`;
               headlineEl.style.opacity = '1';
               headlineEl.style.transform = 'translateY(0)';
             }, 180);
           }
 
           if (ctaBtn) {
-            if (evt.registrationLink) {
-              ctaBtn.href = evt.registrationLink;
+            const safeRegUrl = sanitizeUrl(evt.registrationLink, { allowRelativeHash: true });
+            if (evt.registrationLink && safeRegUrl !== '#') {
+              ctaBtn.href = safeRegUrl;
               ctaBtn.target = '_blank';
               ctaBtn.rel = 'noopener noreferrer';
             } else {
@@ -3162,7 +3809,7 @@
 
               <!-- CTA Buttons Row (Directly Beneath Main Heading) -->
               <div class="academic-cta-row">
-                <a href="${home.primaryBtnUrl}" target="_blank" rel="noopener noreferrer" class="academic-btn-primary">
+                <a href="${this.escapeHtml(sanitizeUrl(home.primaryBtnUrl, { allowRelativeHash: true }))}" target="_blank" rel="noopener noreferrer" class="academic-btn-primary">
                   <span ${isAdminMode ? 'data-edit-path="homeData.primaryBtnText" title="Click to edit button label"' : ''}>${this.escapeHtml(home.primaryBtnText || 'Become a Member')}</span>
                   <span class="academic-arrow-symbol" aria-hidden="true">→</span>
                 </a>
@@ -3180,8 +3827,8 @@
                 <div class="academic-stat-item ${isAdminMode ? 'studio-card-wrapper' : ''}">
                   ${isAdminMode ? `
                     <div class="studio-card-actions">
-                      <button type="button" class="studio-card-btn btn-card-dup" data-card-type="stat" data-card-id="${s.id}" title="Duplicate Stat">❐</button>
-                      <button type="button" class="studio-card-btn btn-card-delete" data-card-type="stat" data-card-id="${s.id}" title="Delete Stat">🗑</button>
+                      <button type="button" class="studio-card-btn btn-card-dup" data-card-type="stat" data-card-id="${this.escapeHtml(s.id)}" title="Duplicate Stat">❐</button>
+                      <button type="button" class="studio-card-btn btn-card-delete" data-card-type="stat" data-card-id="${this.escapeHtml(s.id)}" title="Delete Stat">🗑</button>
                     </div>
                   ` : ''}
                   <div class="academic-stat-value" ${isAdminMode ? `data-edit-path="homeData.stats.${idx}.value" title="Click to edit number"` : ''}>${this.escapeHtml(s.value)}</div>
@@ -3228,8 +3875,8 @@
                   <div class="academic-card ${isAdminMode ? 'studio-card-wrapper' : ''}">
                     ${isAdminMode ? `
                       <div class="studio-card-actions">
-                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="offer" data-card-id="${o.id}" title="Duplicate Card">❐ Copy</button>
-                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="offer" data-card-id="${o.id}" title="Delete Card">🗑 Del</button>
+                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="offer" data-card-id="${this.escapeHtml(o.id)}" title="Duplicate Card">❐ Copy</button>
+                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="offer" data-card-id="${this.escapeHtml(o.id)}" title="Delete Card">🗑 Del</button>
                       </div>
                     ` : ''}
                     <div class="academic-card-icon">
@@ -3259,7 +3906,7 @@
       if (!dtStr) return 'Date & Time TBA';
       try {
         const dt = new Date(dtStr);
-        if (isNaN(dt.getTime())) return dtStr;
+        if (isNaN(dt.getTime())) return this.escapeHtml(dtStr);
         return dt.toLocaleDateString('en-US', {
           weekday: 'short',
           month: 'short',
@@ -3270,7 +3917,7 @@
           hour12: true
         });
       } catch (e) {
-        return dtStr;
+        return this.escapeHtml(dtStr);
       }
     },
 
@@ -3293,7 +3940,27 @@
 
     processAndSanitizePoster(file, callback) {
       if (!file) return;
+      const validMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+      const validExts = ['jpg', 'jpeg', 'png', 'webp'];
+      const fileMime = (file.type || '').toLowerCase();
+      const fileExt = (file.name && file.name.includes('.')) ? file.name.split('.').pop().toLowerCase() : '';
+
+      if (!validMimes.includes(fileMime) || !validExts.includes(fileExt)) {
+        App.showToast('Invalid poster format. Please upload a .jpg, .jpeg, .png, or .webp image.');
+        return;
+      }
+
+      const MAX_POSTER_BYTES = 10 * 1024 * 1024;
+      if (file.size > MAX_POSTER_BYTES) {
+        App.showToast('Poster image exceeds the 10 MB size limit.');
+        return;
+      }
+
       const reader = new FileReader();
+      reader.onerror = () => {
+        console.error('Failed to read poster file.');
+        App.showToast('Failed to read poster image.');
+      };
       reader.onload = (e) => {
         const img = new Image();
         img.onload = () => {
@@ -3332,6 +3999,7 @@
         };
         img.onerror = () => {
           console.error('Failed to load image for sanitization.');
+          App.showToast('Failed to decode poster image.');
         };
         img.src = e.target.result;
       };
@@ -3397,7 +4065,8 @@
         const postTitle = p.title || p.caption || ('Post ' + p.id);
         const shortTitle = postTitle.length > 50 ? postTitle.slice(0, 47) + '...' : postTitle;
         const isSelected = selectedId && selectedId === p.id ? 'selected' : '';
-        return `<option value="${p.id}" ${isSelected}>[${typeLabel}] ${this.escapeHtml(shortTitle)} (ID: ${p.id})</option>`;
+        const safeId = this.escapeHtml(p.id);
+        return `<option value="${safeId}" ${isSelected}>[${typeLabel}] ${this.escapeHtml(shortTitle)} (ID: ${safeId})</option>`;
       }).join('');
     },
 
@@ -3547,14 +4216,16 @@
         return `<tr><td colspan="6" style="text-align: center; padding: 2rem; color: #6B7280;">No events in roster. Use the form above to add an event.</td></tr>`;
       }
       return events.map(evt => {
-        const posterSrc = evt.posterUrl || '';
-        const categoryClass = `category-${(evt.category || 'Workshop').toLowerCase()}`;
+        const posterSrc = sanitizeUrl(evt.posterUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
+        const categorySlug = String(evt.category || 'Workshop').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        const categoryClass = `category-${categorySlug}`;
         const statusColor = evt.status === 'Completed' ? '#6B7280' : '#047857';
+        const safeEventId = this.escapeHtml(evt.id);
         return `
-          <tr data-roster-event-id="${evt.id}">
+          <tr data-roster-event-id="${safeEventId}">
             <td>
               ${posterSrc ? `
-                <img src="${posterSrc}" alt="${this.escapeHtml(evt.title)}" class="events-table-poster" draggable="false" oncontextmenu="return false;" />
+                <img src="${this.escapeHtml(posterSrc)}" alt="${this.escapeHtml(evt.title)}" class="events-table-poster" draggable="false" />
               ` : `
                 <div class="events-table-poster" style="display: flex; align-items: center; justify-content: center; background: #800000; color: #fff; font-size: 0.65rem; font-weight: 700;">16:9</div>
               `}
@@ -3572,9 +4243,9 @@
             </td>
             <td>
               <div class="events-table-actions">
-                <button type="button" class="events-action-btn edit" data-action="edit-event" data-event-id="${evt.id}" title="Edit Event">Edit</button>
-                <button type="button" class="events-action-btn complete-cert" data-action="end-program-cert" data-event-id="${evt.id}" title="End Program / Add Certificate Link">🎓 End Program / Certificate</button>
-                <button type="button" class="events-action-btn delete" data-action="delete-event" data-event-id="${evt.id}" title="Delete Event">Delete</button>
+                <button type="button" class="events-action-btn edit" data-action="edit-event" data-event-id="${safeEventId}" title="Edit Event">Edit</button>
+                <button type="button" class="events-action-btn complete-cert" data-action="end-program-cert" data-event-id="${safeEventId}" title="End Program / Add Certificate Link">🎓 End Program / Certificate</button>
+                <button type="button" class="events-action-btn delete" data-action="delete-event" data-event-id="${safeEventId}" title="Delete Event">Delete</button>
               </div>
             </td>
           </tr>
@@ -3636,22 +4307,23 @@
     generateSingleEventCardHtml(evt) {
       const isUpcoming = (evt.status || 'Upcoming') === 'Upcoming';
       const category = evt.category || 'Workshop';
-      const categoryClass = `category-${category.toLowerCase()}`;
+      const categorySlug = String(category).toLowerCase().replace(/[^a-z0-9_-]/g, '');
+      const categoryClass = `category-${categorySlug}`;
       const formattedDate = this.formatEventDate(evt.dateTime);
-      const calendarUrl = this.buildGoogleCalendarUrl(evt);
+      const calendarUrl = sanitizeUrl(this.buildGoogleCalendarUrl(evt), { allowRelativeHash: true });
       const countdown = this.calculateEventCountdown(evt.dateTime);
+      const safeEventId = this.escapeHtml(evt.id);
+      const safePosterUrl = sanitizeUrl(evt.posterUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
 
-      const posterHtml = evt.posterUrl ? `
+      const posterHtml = safePosterUrl ? `
         <img 
-          src="${evt.posterUrl}" 
+          src="${this.escapeHtml(safePosterUrl)}" 
           alt="${this.escapeHtml(evt.title)}" 
           class="event-poster-img select-none"
           draggable="false"
-          oncontextmenu="return false;"
-          oncopy="return false;"
         />
       ` : `
-        <div class="event-poster-fallback select-none" draggable="false" oncontextmenu="return false;" oncopy="return false;">
+        <div class="event-poster-fallback select-none" draggable="false">
           <div class="event-poster-fallback-emblem">
             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"></path></svg>
           </div>
@@ -3662,22 +4334,27 @@
 
       const hasAttachments = Array.isArray(evt.attachments) && evt.attachments.length > 0;
       const linkedGalleryPostId = evt.linkedGalleryPostId || '';
+      const safeGalleryIdAttr = this.escapeHtml(linkedGalleryPostId);
+      const safeGalleryHref = `#/gallery?post=${this.escapeHtml(encodeURIComponent(linkedGalleryPostId))}`;
+      const safeRegUrl = evt.registrationLink ? sanitizeUrl(evt.registrationLink, { allowRelativeHash: true }) : '#';
+      const hasExternalReg = Boolean(evt.registrationLink && safeRegUrl !== '#' && !safeRegUrl.startsWith('#'));
+      const safeCertUrl = evt.certificateUrl ? sanitizeUrl(evt.certificateUrl, { allowRelativeHash: true, fallback: '' }) : '';
 
       return `
-        <div class="event-display-card" data-event-id="${evt.id}">
+        <div class="event-display-card" data-event-id="${safeEventId}">
           <!-- Poster Container (16:9 ratio, anti-drag/anti-copy with transparent protective shield) -->
-          <div class="event-poster-container select-none" draggable="false" oncontextmenu="return false;" oncopy="return false;">
+          <div class="event-poster-container select-none" draggable="false">
             <span class="event-category-badge ${categoryClass}">
               ${this.escapeHtml(category)}
             </span>
             ${linkedGalleryPostId ? `
-              <a href="#/gallery?post=${linkedGalleryPostId}" class="event-video-overlay-badge" data-gallery-redirect="${linkedGalleryPostId}" title="Watch event video in Gallery">
+              <a href="${safeGalleryHref}" class="event-video-overlay-badge" data-gallery-redirect="${safeGalleryIdAttr}" title="Watch event video in Gallery">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
                 <span>Watch Video</span>
               </a>
             ` : ''}
             ${posterHtml}
-            <div class="image-protection-shield select-none" aria-hidden="true" oncontextmenu="return false;"></div>
+            <div class="image-protection-shield select-none" aria-hidden="true"></div>
           </div>
 
           <!-- Card Body -->
@@ -3685,13 +4362,13 @@
             <h3 class="event-card-title">${this.escapeHtml(evt.title)}</h3>
 
             ${isUpcoming ? `
-              <div class="event-countdown-bar" data-countdown-target="${evt.dateTime}">
+              <div class="event-countdown-bar" data-countdown-target="${this.escapeHtml(evt.dateTime)}">
                 ${countdown.isLive ? `
                   <span class="event-live-now-badge">🔴 Live Now</span>
                 ` : `
                   <div class="event-countdown-pill">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-                    <span class="event-countdown-val">${countdown.text}</span>
+                    <span class="event-countdown-val">${this.escapeHtml(countdown.text)}</span>
                   </div>
                 `}
               </div>
@@ -3717,10 +4394,20 @@
               <div class="event-attachments-wrap">
                 ${evt.attachments.map(att => {
                   const isPdf = att.type === 'pdf' || (att.name && att.name.toLowerCase().endsWith('.pdf'));
+                  const safeAttUrl = sanitizeUrl(att.url, {
+                    allowRelativeHash: false,
+                    allowDataMedia: true,
+                    allowDataPdf: isPdf,
+                    fallback: ''
+                  });
+                  if (!safeAttUrl) return '';
                   const icon = isPdf ? '📄' : (att.type === 'video' ? '🎬' : '📷');
                   const label = isPdf ? (att.name || 'Download Brochure (PDF)') : (att.name || 'View Attachment');
+                  const isDataUri = safeAttUrl.startsWith('data:');
+                  const targetAttr = (!isDataUri && !isPdf) ? 'target="_blank"' : '';
+                  const downloadName = att.name || (isPdf ? 'document.pdf' : 'attachment');
                   return `
-                    <a href="${att.url}" target="_blank" rel="noopener noreferrer" class="event-attachment-pill" download="${this.escapeHtml(att.name || 'document')}">
+                    <a href="${this.escapeHtml(safeAttUrl)}" ${targetAttr} rel="noopener noreferrer" class="event-attachment-pill" download="${this.escapeHtml(downloadName)}">
                       <span>${icon}</span>
                       <span>${this.escapeHtml(label)}</span>
                     </a>
@@ -3731,7 +4418,7 @@
 
             <!-- Cross-linked Gallery Video Link -->
             ${linkedGalleryPostId ? `
-              <a href="#/gallery?post=${linkedGalleryPostId}" class="event-btn-gallery-link" data-gallery-redirect="${linkedGalleryPostId}">
+              <a href="${safeGalleryHref}" class="event-btn-gallery-link" data-gallery-redirect="${safeGalleryIdAttr}">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"></polygon><rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect></svg>
                 <span>🎥 Watch in Gallery</span>
               </a>
@@ -3741,15 +4428,15 @@
             <div class="event-card-cta-row">
               ${isUpcoming ? `
                 <a 
-                  href="${evt.registrationLink || '#'}" 
-                  ${evt.registrationLink ? 'target="_blank" rel="noopener noreferrer"' : ''}
+                  href="${this.escapeHtml(safeRegUrl)}" 
+                  ${hasExternalReg ? 'target="_blank" rel="noopener noreferrer"' : ''}
                   class="event-btn-register"
                 >
                   <span>Register Now</span>
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
                 </a>
                 <a 
-                  href="${calendarUrl}" 
+                  href="${this.escapeHtml(calendarUrl)}" 
                   target="_blank" 
                   rel="noopener noreferrer" 
                   class="event-btn-calendar"
@@ -3759,8 +4446,8 @@
                   <span>Add to Google Calendar</span>
                 </a>
               ` : `
-                ${evt.certificateUrl ? `
-                  <a href="${evt.certificateUrl}" target="_blank" rel="noopener noreferrer" class="event-btn-certificate">
+                ${safeCertUrl ? `
+                  <a href="${this.escapeHtml(safeCertUrl)}" target="_blank" rel="noopener noreferrer" class="event-btn-certificate">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"></path><path d="M6 12v5c3 3 9 3 12 0v-5"></path></svg>
                     <span>🎓 Get Certificate / View Credentials</span>
                   </a>
@@ -3856,30 +4543,82 @@
         const attDropzone = contentEl.querySelector('#admin-attachments-dropzone');
         const attFileInput = contentEl.querySelector('#admin-event-attachments-file');
 
-        const processIncomingAttachments = (files) => {
+        const processIncomingAttachments = async (files) => {
+          if (!AuthService.isAuthenticated()) return;
           if (!files || files.length === 0) return;
-          Array.from(files).forEach(file => {
-            const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
-            const isVid = file.type.startsWith('video/') || file.name.toLowerCase().endsWith('.mp4') || file.name.toLowerCase().endsWith('.webm');
-            const attType = isPdf ? 'pdf' : (isVid ? 'video' : 'image');
+
+          const MAX_PDF_BYTES = 2 * 1024 * 1024;
+          const MAX_IMG_BYTES = 5 * 1024 * 1024;
+          const MAX_VID_BYTES = 8 * 1024 * 1024;
+          const ALLOWED_IMG_MIMES = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+          const ALLOWED_IMG_EXTS = ['jpg', 'jpeg', 'png', 'webp'];
+          const ALLOWED_VID_MIMES = ['video/mp4', 'video/webm'];
+          const ALLOWED_VID_EXTS = ['mp4', 'webm'];
+
+          for (const file of Array.from(files)) {
+            const fileMime = (file.type || '').toLowerCase();
+            const fileExt = (file.name && file.name.includes('.')) ? file.name.split('.').pop().toLowerCase() : '';
+
+            const isPdf = fileMime === 'application/pdf' && fileExt === 'pdf';
+            const isImg = ALLOWED_IMG_MIMES.includes(fileMime) && ALLOWED_IMG_EXTS.includes(fileExt);
+            const isVid = ALLOWED_VID_MIMES.includes(fileMime) && ALLOWED_VID_EXTS.includes(fileExt);
+
+            if (!isPdf && !isImg && !isVid) {
+              App.showToast(`Rejected "${file.name}": only .pdf, .jpg, .jpeg, .png, .webp, .mp4, .webm allowed.`);
+              continue;
+            }
+
+            if (isPdf && file.size > MAX_PDF_BYTES) {
+              App.showToast(`Rejected "${file.name}": PDF exceeds 2 MB cap.`);
+              continue;
+            }
+            if (isImg && file.size > MAX_IMG_BYTES) {
+              App.showToast(`Rejected "${file.name}": image exceeds 5 MB cap.`);
+              continue;
+            }
+            if (isVid && file.size > MAX_VID_BYTES) {
+              App.showToast(`Rejected "${file.name}": video exceeds 8 MB cap.`);
+              continue;
+            }
+
+            if (isImg) {
+              try {
+                const sanitized = await PublicRenderer.processAndSanitizeGalleryMedia(file);
+                stagedAttachments.push({
+                  id: 'att-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+                  type: 'image',
+                  url: sanitized.url,
+                  name: file.name
+                });
+                renderStagedAttachments();
+                App.showToast(`Attached & sanitized: ${file.name}`);
+              } catch (err) {
+                App.showToast(err && err.message ? err.message : `Failed to process ${file.name}.`);
+              }
+              continue;
+            }
 
             const reader = new FileReader();
             reader.onload = (re) => {
               stagedAttachments.push({
                 id: 'att-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
-                type: attType,
+                type: isPdf ? 'pdf' : 'video',
                 url: re.target.result,
                 name: file.name
               });
               renderStagedAttachments();
               App.showToast(`Attached: ${file.name}`);
             };
+            reader.onerror = () => {
+              App.showToast(`Failed to read attachment: ${file.name}`);
+            };
             reader.readAsDataURL(file);
-          });
+          }
         };
 
         if (attDropzone && attFileInput) {
           attDropzone.addEventListener('click', (e) => {
+            if (!AuthService.isAuthenticated()) return;
             if (e.target !== attFileInput) attFileInput.click();
           });
           attDropzone.addEventListener('dragover', (e) => {
@@ -3904,6 +4643,7 @@
         }
 
         const handlePosterFile = (file) => {
+          if (!AuthService.isAuthenticated()) return;
           PublicRenderer.processAndSanitizePoster(file, (sanitizedUrl) => {
             if (posterDataInput) posterDataInput.value = sanitizedUrl;
             if (previewImg) previewImg.src = sanitizedUrl;
@@ -3915,6 +4655,7 @@
 
         if (dropzone && fileInput) {
           dropzone.addEventListener('click', (e) => {
+            if (!AuthService.isAuthenticated()) return;
             if (e.target !== fileInput) {
               fileInput.click();
             }
@@ -3937,7 +4678,7 @@
             dropzone.style.borderColor = 'rgba(128, 0, 0, 0.3)';
             dropzone.style.background = '#FDFBFB';
             const files = e.dataTransfer.files;
-            if (files && files[0] && files[0].type.startsWith('image/')) {
+            if (files && files[0]) {
               handlePosterFile(files[0]);
             }
           });
@@ -3952,6 +4693,7 @@
         // Form Submit
         form.addEventListener('submit', (e) => {
           e.preventDefault();
+          if (!AuthService.isAuthenticated()) return;
           const editId = form.querySelector('#admin-event-edit-id').value;
           const title = form.querySelector('#admin-event-title').value.trim();
           const category = form.querySelector('#admin-event-category').value;
@@ -3959,11 +4701,13 @@
           const venue = form.querySelector('#admin-event-venue').value.trim();
           const status = form.querySelector('#admin-event-status').value;
           const deadline = form.querySelector('#admin-event-deadline') ? form.querySelector('#admin-event-deadline').value : '';
-          const certificateUrl = form.querySelector('#admin-event-cert-url') ? form.querySelector('#admin-event-cert-url').value.trim() : '';
+          const rawCertUrl = form.querySelector('#admin-event-cert-url') ? form.querySelector('#admin-event-cert-url').value.trim() : '';
+          const certificateUrl = rawCertUrl ? sanitizeUrl(rawCertUrl, { allowRelativeHash: true, fallback: '' }) : '';
           const linkedGalleryPostId = form.querySelector('#admin-event-linked-gallery') ? form.querySelector('#admin-event-linked-gallery').value : '';
-          const registrationLink = form.querySelector('#admin-event-reg-link').value.trim();
+          const rawRegLink = form.querySelector('#admin-event-reg-link').value.trim();
+          const registrationLink = rawRegLink ? sanitizeUrl(rawRegLink, { allowRelativeHash: true, fallback: '' }) : '';
           const description = form.querySelector('#admin-event-desc').value.trim();
-          const posterUrl = form.querySelector('#admin-event-poster-data').value;
+          const posterUrl = sanitizeUrl(form.querySelector('#admin-event-poster-data').value, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
 
           if (!title || !dateTime || !venue) {
             alert('Please fill in all required fields (Title, Date & Time, Venue).');
@@ -4047,10 +4791,23 @@
       }
 
       // 3. Event Roster Actions (Edit, Delete & End Program / Certificate) & Interactive Links
-      contentEl.addEventListener('click', (e) => {
+      const eventsWrap = contentEl.querySelector('.events-page-wrap') || contentEl;
+      eventsWrap.addEventListener('contextmenu', (e) => {
+        if (e.target.closest('.events-table-poster, .event-poster-img, .event-poster-fallback, .event-poster-container, .image-protection-shield')) {
+          e.preventDefault();
+        }
+      });
+      eventsWrap.addEventListener('copy', (e) => {
+        if (e.target.closest('.event-poster-container, .event-poster-fallback, .event-poster-img')) {
+          e.preventDefault();
+        }
+      });
+
+      eventsWrap.addEventListener('click', (e) => {
         // Remove Staged Attachment
         const removeAttBtn = e.target.closest('[data-remove-attachment]');
         if (removeAttBtn) {
+          if (!AuthService.isAuthenticated()) return;
           const idx = parseInt(removeAttBtn.getAttribute('data-remove-attachment'), 10);
           if (!isNaN(idx) && idx >= 0 && idx < stagedAttachments.length) {
             stagedAttachments.splice(idx, 1);
@@ -4064,7 +4821,7 @@
         if (galleryRedirect) {
           const postId = galleryRedirect.getAttribute('data-gallery-redirect');
           if (postId) {
-            window.location.hash = `#/gallery?post=${postId}`;
+            window.location.hash = `#/gallery?post=${encodeURIComponent(postId)}`;
           }
           return;
         }
@@ -4072,6 +4829,7 @@
         // Edit Event
         const editBtn = e.target.closest('[data-action="edit-event"]');
         if (editBtn) {
+          if (!AuthService.isAuthenticated()) return;
           const eventId = editBtn.getAttribute('data-event-id');
           const blueprint = SiteStore.get();
           const events = (blueprint.eventsData && blueprint.eventsData.events) || DEFAULT_EVENTS_DATA.events;
@@ -4105,8 +4863,9 @@
           const previewImg = form.querySelector('#admin-poster-preview-img');
           const dropPrompt = form.querySelector('#admin-dropzone-prompt');
 
-          if (evt.posterUrl) {
-            if (previewImg) previewImg.src = evt.posterUrl;
+          const safePoster = sanitizeUrl(evt.posterUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
+          if (safePoster) {
+            if (previewImg) previewImg.src = safePoster;
             if (previewWrap) previewWrap.style.display = 'block';
             if (dropPrompt) dropPrompt.style.display = 'none';
           } else {
@@ -4125,6 +4884,7 @@
         // End Program / Certificate Action in Roster Table (Non-blocking Custom Modal)
         const endProgBtn = e.target.closest('[data-action="end-program-cert"]');
         if (endProgBtn) {
+          if (!AuthService.isAuthenticated()) return;
           const eventId = endProgBtn.getAttribute('data-event-id');
           const blueprint = SiteStore.get();
           const events = (blueprint.eventsData && blueprint.eventsData.events) || DEFAULT_EVENTS_DATA.events;
@@ -4155,6 +4915,7 @@
         // Delete Event (Instant Delete + Undo / Ctrl+Z)
         const deleteBtn = e.target.closest('[data-action="delete-event"]');
         if (deleteBtn) {
+          if (!AuthService.isAuthenticated()) return;
           const eventId = deleteBtn.getAttribute('data-event-id');
           const blueprint = SiteStore.get();
           if (!blueprint.eventsData) blueprint.eventsData = deepClone(DEFAULT_EVENTS_DATA);
@@ -4170,6 +4931,7 @@
 
           // Register in UndoManager
           const undoRestore = () => {
+            if (!AuthService.isAuthenticated()) return;
             const currentBp = SiteStore.get();
             if (!currentBp.eventsData) currentBp.eventsData = deepClone(DEFAULT_EVENTS_DATA);
             if (!Array.isArray(currentBp.eventsData.events)) currentBp.eventsData.events = [];
@@ -4196,10 +4958,12 @@
 
         certForm.addEventListener('submit', (e) => {
           e.preventDefault();
+          if (!AuthService.isAuthenticated()) return;
           const idInput = certForm.querySelector('#end-program-target-event-id');
           const urlInput = certForm.querySelector('#end-program-modal-cert-url');
           const targetId = idInput ? idInput.value : '';
-          const certUrl = urlInput ? urlInput.value.trim() : '';
+          const rawCertUrl = urlInput ? urlInput.value.trim() : '';
+          const certUrl = rawCertUrl ? sanitizeUrl(rawCertUrl, { allowRelativeHash: true, fallback: '' }) : '';
 
           const blueprint = SiteStore.get();
           const events = (blueprint.eventsData && blueprint.eventsData.events) || DEFAULT_EVENTS_DATA.events;
@@ -4210,7 +4974,9 @@
             evt.certificateUrl = certUrl;
             SiteStore.save(blueprint);
             App.showToast(`"${evt.title}" marked as Completed with certificates enabled!`);
-            PublicRenderer.refreshEventsSection(contentEl);
+            const activeDash = document.getElementById('events-admin-dashboard');
+            const activeTarget = activeDash ? activeDash.closest('#admin-live-render, #public-content') : document.getElementById('public-content');
+            if (activeTarget) PublicRenderer.refreshEventsSection(activeTarget);
           }
 
           certModal.classList.add('hidden');
@@ -4277,6 +5043,7 @@
       const submitBtn = contentEl.querySelector('#contact-form-submit-btn');
 
       if (form) {
+        let formRenderedAt = Date.now();
         form.addEventListener('submit', async (e) => {
           e.preventDefault();
 
@@ -4285,12 +5052,14 @@
           const phoneInput = form.querySelector('#form-telephone');
           const subjectInput = form.querySelector('#form-subject');
           const messageInput = form.querySelector('#form-message');
+          const hpInput = form.querySelector('input[name="website"]');
 
           const name = (nameInput && nameInput.value.trim()) || '';
           const email = (emailInput && emailInput.value.trim()) || '';
           const telephone = (phoneInput && phoneInput.value.trim()) || '';
           const subject = (subjectInput && subjectInput.value.trim()) || '';
           const message = (messageInput && messageInput.value.trim()) || '';
+          const website = (hpInput && hpInput.value) || '';
 
           // Client Validation
           const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -4335,7 +5104,7 @@
                 'Content-Type': 'application/json',
                 'Accept': 'application/json'
               },
-              body: JSON.stringify({ name, email, telephone, subject, message })
+              body: JSON.stringify({ name, email, telephone, subject, message, website, formRenderedAt })
             });
 
             const data = await response.json().catch(() => ({}));
@@ -4347,21 +5116,26 @@
               }
               if (feedback) feedback.style.display = 'flex';
               form.reset();
+              formRenderedAt = Date.now();
               App.showToast('Inquiry delivered to ishmt@tkmce.ac.in');
             } else {
-              throw new Error(data.message || 'Server returned an error status.');
+              throw new Error(data.error || data.message || 'Server returned an error status.');
             }
           } catch (err) {
             console.warn('Direct API submission notice:', err);
             // Fallback for static preview or serverless offline
-            const mailtoUrl = `mailto:ishmt@tkmce.ac.in?subject=${encodeURIComponent('[ISHMT Inquiry] ' + subject)}&body=${encodeURIComponent('From: ' + name + ' (' + email + ')\nPhone: ' + (telephone || 'N/A') + '\n\n' + message)}`;
+            const mailtoUrl = sanitizeUrl(
+              `mailto:ishmt@tkmce.ac.in?subject=${encodeURIComponent('[ISHMT Inquiry] ' + subject)}&body=${encodeURIComponent('From: ' + name + ' (' + email + ')\nPhone: ' + (telephone || 'N/A') + '\n\n' + message)}`,
+              { allowRelativeHash: false, allowMailto: true }
+            );
+            const safeErrMsg = PublicRenderer.escapeHtml((err && err.message) || 'Automated backend mailer is currently unreachable.');
 
             if (errorContent) {
               errorContent.innerHTML = `
-                <div><strong>Notice:</strong> Automated backend mailer is currently unreachable.</div>
+                <div><strong>Notice:</strong> ${safeErrMsg}</div>
                 <div style="margin-top: 0.35rem;">
                   Click here to send directly via your email app:
-                  <a href="${mailtoUrl}" style="color: #800000; font-weight: 700; text-decoration: underline; margin-left: 0.25rem;">
+                  <a href="${PublicRenderer.escapeHtml(mailtoUrl)}" style="color: #800000; font-weight: 700; text-decoration: underline; margin-left: 0.25rem;">
                     Launch Email to ishmt@tkmce.ac.in &rarr;
                   </a>
                 </div>
@@ -4458,6 +5232,7 @@
               </div>
 
               <form id="academic-contact-form">
+                <input type="text" name="website" class="contact-hp-field" tabindex="-1" autocomplete="off" aria-hidden="true" />
                 <div class="contact-minimal-field">
                   <input type="text" id="form-name" class="contact-minimal-input" placeholder="Name *" required />
                 </div>
@@ -4520,7 +5295,7 @@
                     <span ${isAdminMode ? 'data-edit-path="contactData.regionalChapter.line1"' : ''}>${this.escapeHtml(r.line1)}</span><br>
                     <span ${isAdminMode ? 'data-edit-path="contactData.regionalChapter.line2"' : ''}>${this.escapeHtml(r.line2)}</span><br>
                     <span style="display: block; margin-top: 0.35rem;">
-                      <strong>Email: </strong><a href="mailto:${r.email}" style="color: #8B1014; text-decoration: underline;" ${isAdminMode ? 'data-edit-path="contactData.regionalChapter.email"' : ''}>${this.escapeHtml(r.email)}</a>
+                      <strong>Email: </strong><a href="${this.escapeHtml(sanitizeUrl('mailto:' + (r.email || ''), { allowRelativeHash: false, allowMailto: true }))}" style="color: #8B1014; text-decoration: underline;" ${isAdminMode ? 'data-edit-path="contactData.regionalChapter.email"' : ''}>${this.escapeHtml(r.email)}</a>
                     </span>
                   </address>
                 </div>
@@ -4672,7 +5447,7 @@
       const totalCount = (data.roster || []).length;
 
       return `
-        <div class="execom-section select-none" ${!isAdminMode ? 'oncontextmenu="return false;" oncopy="return false;" oncut="return false;" ondragstart="return false;"' : ''}>
+        <div class="execom-section select-none">
           <!-- A. Minimalist Header & Stats -->
           <div class="execom-header">
             <div class="execom-badge-sub" ${isAdminMode ? 'data-edit-path="execomData.meta.department"' : ''}>${this.escapeHtml(data.meta.department)} • TKMCE</div>
@@ -4722,13 +5497,15 @@
               ${peakLeader ? (() => {
                 const l = peakLeader;
                 const fullIdx = data.seniorExecom.findIndex(m => m.id === l.id);
+                const safeId = this.escapeHtml(l.id);
+                const safeAvatarUrl = sanitizeUrl(l.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
                 return `
-                  <div class="execom-leader-card member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${l.id}" data-member-type="senior" draggable="false" title="Click to view member profile">
+                  <div class="execom-leader-card member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${safeId}" data-member-type="senior" draggable="false" title="Click to view member profile">
                     ${isAdminMode ? `
                       <div class="studio-card-actions">
-                        <button type="button" class="studio-card-btn btn-card-photo" data-card-type="senior" data-card-id="${l.id}" title="Upload / Adjust Photo">📷 Photo</button>
-                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="senior" data-card-id="${l.id}" title="Duplicate Member">❐ Copy</button>
-                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="senior" data-card-id="${l.id}" title="Delete Member">🗑 Del</button>
+                        <button type="button" class="studio-card-btn btn-card-photo" data-card-type="senior" data-card-id="${safeId}" title="Upload / Adjust Photo">📷 Photo</button>
+                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="senior" data-card-id="${safeId}" title="Duplicate Member">❐ Copy</button>
+                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="senior" data-card-id="${safeId}" title="Delete Member">🗑 Del</button>
                       </div>
                     ` : ''}
                     <div>
@@ -4738,8 +5515,8 @@
                       </div>
                       <div class="execom-avatar-wrap">
                         <div class="execom-avatar-container">
-                          ${l.avatarUrl ? `
-                            <img src="${this.escapeHtml(l.avatarUrl)}" alt="${this.escapeHtml(l.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
+                          ${safeAvatarUrl ? `
+                            <img src="${this.escapeHtml(safeAvatarUrl)}" alt="${this.escapeHtml(l.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
                           ` : `
                             <div class="execom-avatar-initials">${this.escapeHtml(l.avatar || 'PR')}</div>
                           `}
@@ -4767,13 +5544,15 @@
             <div class="execom-pyramid-row-2">
               ${coreAdminLeaders.map(l => {
                 const fullIdx = data.seniorExecom.findIndex(m => m.id === l.id);
+                const safeId = this.escapeHtml(l.id);
+                const safeAvatarUrl = sanitizeUrl(l.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
                 return `
-                  <div class="execom-leader-card member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${l.id}" data-member-type="senior" draggable="false" title="Click to view member profile">
+                  <div class="execom-leader-card member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${safeId}" data-member-type="senior" draggable="false" title="Click to view member profile">
                     ${isAdminMode ? `
                       <div class="studio-card-actions">
-                        <button type="button" class="studio-card-btn btn-card-photo" data-card-type="senior" data-card-id="${l.id}" title="Upload / Adjust Photo">📷 Photo</button>
-                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="senior" data-card-id="${l.id}" title="Duplicate Member">❐ Copy</button>
-                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="senior" data-card-id="${l.id}" title="Delete Member">🗑 Del</button>
+                        <button type="button" class="studio-card-btn btn-card-photo" data-card-type="senior" data-card-id="${safeId}" title="Upload / Adjust Photo">📷 Photo</button>
+                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="senior" data-card-id="${safeId}" title="Duplicate Member">❐ Copy</button>
+                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="senior" data-card-id="${safeId}" title="Delete Member">🗑 Del</button>
                       </div>
                     ` : ''}
                     <div>
@@ -4783,8 +5562,8 @@
                       </div>
                       <div class="execom-avatar-wrap">
                         <div class="execom-avatar-container">
-                          ${l.avatarUrl ? `
-                            <img src="${this.escapeHtml(l.avatarUrl)}" alt="${this.escapeHtml(l.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
+                          ${safeAvatarUrl ? `
+                            <img src="${this.escapeHtml(safeAvatarUrl)}" alt="${this.escapeHtml(l.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
                           ` : `
                             <div class="execom-avatar-initials">${this.escapeHtml(l.avatar || 'EX')}</div>
                           `}
@@ -4812,13 +5591,15 @@
             <div class="execom-tier3-leads-grid">
               ${functionalLeads.map(m => {
                 const fullIdx = data.seniorExecom.findIndex(item => item.id === m.id);
+                const safeId = this.escapeHtml(m.id);
+                const safeAvatarUrl = sanitizeUrl(m.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
                 return `
-                  <div class="execom-func-card is-lead member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${m.id}" data-member-type="senior" draggable="false" title="Click to view member profile">
+                  <div class="execom-func-card is-lead member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${safeId}" data-member-type="senior" draggable="false" title="Click to view member profile">
                     ${isAdminMode ? `
                       <div class="studio-card-actions">
-                        <button type="button" class="studio-card-btn btn-card-photo" data-card-type="senior" data-card-id="${m.id}" title="Upload / Adjust Photo">📷 Photo</button>
-                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="senior" data-card-id="${m.id}" title="Duplicate Member">❐ Copy</button>
-                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="senior" data-card-id="${m.id}" title="Delete Member">🗑 Del</button>
+                        <button type="button" class="studio-card-btn btn-card-photo" data-card-type="senior" data-card-id="${safeId}" title="Upload / Adjust Photo">📷 Photo</button>
+                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="senior" data-card-id="${safeId}" title="Duplicate Member">❐ Copy</button>
+                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="senior" data-card-id="${safeId}" title="Delete Member">🗑 Del</button>
                       </div>
                     ` : ''}
                     <div>
@@ -4828,8 +5609,8 @@
                       </div>
                       <div class="execom-func-mid">
                         <div class="execom-avatar-container mini">
-                          ${m.avatarUrl ? `
-                            <img src="${this.escapeHtml(m.avatarUrl)}" alt="${this.escapeHtml(m.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
+                          ${safeAvatarUrl ? `
+                            <img src="${this.escapeHtml(safeAvatarUrl)}" alt="${this.escapeHtml(m.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
                           ` : `
                             <div class="execom-avatar-initials">${this.escapeHtml(m.avatar || 'FL')}</div>
                           `}
@@ -4857,13 +5638,15 @@
             <div class="execom-tier4-members-grid">
               ${functionalMembers.map(m => {
                 const fullIdx = data.seniorExecom.findIndex(item => item.id === m.id);
+                const safeId = this.escapeHtml(m.id);
+                const safeAvatarUrl = sanitizeUrl(m.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
                 return `
-                  <div class="execom-func-card member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${m.id}" data-member-type="senior" draggable="false" title="Click to view member profile">
+                  <div class="execom-func-card member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${safeId}" data-member-type="senior" draggable="false" title="Click to view member profile">
                     ${isAdminMode ? `
                       <div class="studio-card-actions">
-                        <button type="button" class="studio-card-btn btn-card-photo" data-card-type="senior" data-card-id="${m.id}" title="Upload / Adjust Photo">📷 Photo</button>
-                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="senior" data-card-id="${m.id}" title="Duplicate Member">❐ Copy</button>
-                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="senior" data-card-id="${m.id}" title="Delete Member">🗑 Del</button>
+                        <button type="button" class="studio-card-btn btn-card-photo" data-card-type="senior" data-card-id="${safeId}" title="Upload / Adjust Photo">📷 Photo</button>
+                        <button type="button" class="studio-card-btn btn-card-dup" data-card-type="senior" data-card-id="${safeId}" title="Duplicate Member">❐ Copy</button>
+                        <button type="button" class="studio-card-btn btn-card-delete" data-card-type="senior" data-card-id="${safeId}" title="Delete Member">🗑 Del</button>
                       </div>
                     ` : ''}
                     <div>
@@ -4873,8 +5656,8 @@
                       </div>
                       <div class="execom-func-mid">
                         <div class="execom-avatar-container mini">
-                          ${m.avatarUrl ? `
-                            <img src="${this.escapeHtml(m.avatarUrl)}" alt="${this.escapeHtml(m.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
+                          ${safeAvatarUrl ? `
+                            <img src="${this.escapeHtml(safeAvatarUrl)}" alt="${this.escapeHtml(m.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
                           ` : `
                             <div class="execom-avatar-initials">${this.escapeHtml(m.avatar || 'FM')}</div>
                           `}
@@ -4918,21 +5701,24 @@
             </div>
 
             <div class="execom-junior-grid">
-              ${data.juniorExecom.map((j, idx) => `
-                <div class="execom-junior-card member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${j.id}" data-member-type="junior" draggable="false" title="Click to view member profile">
+              ${data.juniorExecom.map((j, idx) => {
+                const safeId = this.escapeHtml(j.id);
+                const safeAvatarUrl = sanitizeUrl(j.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
+                return `
+                <div class="execom-junior-card member-card-interactive ${isAdminMode ? 'studio-card-wrapper' : ''}" data-member-id="${safeId}" data-member-type="junior" draggable="false" title="Click to view member profile">
                   ${isAdminMode ? `
                     <div class="studio-card-actions">
-                      <button type="button" class="studio-card-btn btn-card-photo" data-card-type="junior" data-card-id="${j.id}" title="Upload / Adjust Photo">📷 Photo</button>
-                      <button type="button" class="studio-card-btn btn-card-dup" data-card-type="junior" data-card-id="${j.id}" title="Duplicate Track">❐ Copy</button>
-                      <button type="button" class="studio-card-btn btn-card-delete" data-card-type="junior" data-card-id="${j.id}" title="Delete Track">🗑 Del</button>
+                      <button type="button" class="studio-card-btn btn-card-photo" data-card-type="junior" data-card-id="${safeId}" title="Upload / Adjust Photo">📷 Photo</button>
+                      <button type="button" class="studio-card-btn btn-card-dup" data-card-type="junior" data-card-id="${safeId}" title="Duplicate Track">❐ Copy</button>
+                      <button type="button" class="studio-card-btn btn-card-delete" data-card-type="junior" data-card-id="${safeId}" title="Delete Track">🗑 Del</button>
                     </div>
                   ` : ''}
                   <div>
                     <span class="execom-track-pill" ${isAdminMode ? `data-edit-path="execomData.juniorExecom.${idx}.track" title="Click to edit track"` : ''}>${this.escapeHtml(j.track)}</span>
                     <div class="execom-junior-mid">
                       <div class="execom-avatar-container mini">
-                        ${j.avatarUrl ? `
-                          <img src="${this.escapeHtml(j.avatarUrl)}" alt="${this.escapeHtml(j.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
+                        ${safeAvatarUrl ? `
+                          <img src="${this.escapeHtml(safeAvatarUrl)}" alt="${this.escapeHtml(j.name)}" class="execom-avatar-img pointer-events-none select-none" draggable="false">
                         ` : `
                           <div class="execom-avatar-initials">${this.escapeHtml(j.avatar || 'JR')}</div>
                         `}
@@ -4952,7 +5738,8 @@
                     <span>Session 2026–27</span>
                   </div>
                 </div>
-              `).join('')}
+              `;
+              }).join('')}
             </div>
 
             ${isAdminMode ? `
@@ -5085,7 +5872,7 @@
                   <td class="execom-td-name">${PublicRenderer.escapeHtml(m.name)}</td>
                   <td>${PublicRenderer.escapeHtml(m.programme)}</td>
                   <td>${PublicRenderer.escapeHtml(m.department)}</td>
-                  <td style="text-align: center;"><span class="execom-sem-tag">${m.semester}</span></td>
+                  <td style="text-align: center;"><span class="execom-sem-tag">${PublicRenderer.escapeHtml(m.semester)}</span></td>
                   <td>
                     <span class="execom-general-status">General Member</span>
                   </td>
@@ -5134,32 +5921,33 @@
         });
       });
 
-      // Strict Anti-Copy & Anti-Download Event Interception on Public View
-      container.addEventListener('contextmenu', (e) => {
-        if (!container.closest('#admin-studio')) {
+      // Strict Anti-Copy & Anti-Download Event Interception scoped to .execom-section
+      const execomSec = container.querySelector('.execom-section') || container;
+      execomSec.addEventListener('contextmenu', (e) => {
+        if (!execomSec.closest('#admin-studio')) {
           e.preventDefault();
           return false;
         }
       });
-      container.addEventListener('copy', (e) => {
-        if (!container.closest('#admin-studio')) {
+      execomSec.addEventListener('copy', (e) => {
+        if (!execomSec.closest('#admin-studio')) {
           e.preventDefault();
           return false;
         }
       });
-      container.addEventListener('cut', (e) => {
-        if (!container.closest('#admin-studio')) {
+      execomSec.addEventListener('cut', (e) => {
+        if (!execomSec.closest('#admin-studio')) {
           e.preventDefault();
           return false;
         }
       });
-      container.addEventListener('dragstart', (e) => {
+      execomSec.addEventListener('dragstart', (e) => {
         e.preventDefault();
         return false;
       });
 
       // Interactive Member Card Click -> Open Detail Popup Modal
-      container.addEventListener('click', (e) => {
+      execomSec.addEventListener('click', (e) => {
         if (e.target.closest('.studio-card-actions') || e.target.closest('.studio-add-card-placeholder')) {
           return;
         }
@@ -5344,7 +6132,8 @@
       if (zoomRange) zoomRange.value = '1';
       if (zoomVal) zoomVal.textContent = '1.0×';
 
-      if (member.avatarUrl) {
+      const safeAvatarUrl = sanitizeUrl(member.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
+      if (safeAvatarUrl) {
         if (fileNameEl) fileNameEl.textContent = 'Current active photo loaded';
         if (removeBtn) removeBtn.style.display = 'inline-block';
         const img = new Image();
@@ -5352,7 +6141,7 @@
           this.image = img;
           this.renderStage();
         };
-        img.src = member.avatarUrl;
+        img.src = safeAvatarUrl;
       } else {
         if (fileNameEl) fileNameEl.textContent = 'No photo uploaded (using initials badge)';
         if (removeBtn) removeBtn.style.display = 'none';
@@ -5375,8 +6164,8 @@
       if (!file) return;
 
       const validTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
-      const fileExt = file.name.split('.').pop().toLowerCase();
-      if (!validTypes.includes(file.type.toLowerCase()) && !['jpg', 'jpeg', 'png', 'webp'].includes(fileExt)) {
+      const fileExt = (file.name && file.name.includes('.')) ? file.name.split('.').pop().toLowerCase() : '';
+      if (!validTypes.includes((file.type || '').toLowerCase()) || !['jpg', 'jpeg', 'png', 'webp'].includes(fileExt)) {
         alert('Invalid file format. Please upload a .jpg, .jpeg, .png, or .webp image.');
         return;
       }
@@ -5478,12 +6267,15 @@
     },
 
     removePhoto() {
+      if (!AuthService.isAuthenticated()) return;
       if (!this.activeMember) return;
+      const targetType = this.activeMember.type;
+      const targetId = this.activeMember.id;
       const memberName = this.activeMember.name;
       const blueprint = SiteStore.get();
       const data = blueprint.execomData || DEFAULT_EXECOM_DATA;
-      const list = this.activeMember.type === 'senior' ? data.seniorExecom : data.juniorExecom;
-      const member = list.find(m => m.id === this.activeMember.id);
+      const list = targetType === 'senior' ? data.seniorExecom : data.juniorExecom;
+      const member = list.find(m => m.id === targetId);
       if (member) {
         const oldAvatarUrl = member.avatarUrl;
         const oldAvatarFileId = member.avatarFileId;
@@ -5497,10 +6289,11 @@
         this.close();
 
         const undoRestore = () => {
+          if (!AuthService.isAuthenticated()) return;
           const curBp = SiteStore.get();
           const d = curBp.execomData || DEFAULT_EXECOM_DATA;
-          const l = member.type === 'senior' ? d.seniorExecom : d.juniorExecom;
-          const m = l.find(x => x.id === member.id);
+          const l = targetType === 'senior' ? d.seniorExecom : d.juniorExecom;
+          const m = l.find(x => x.id === targetId);
           if (m) {
             m.avatarUrl = oldAvatarUrl;
             m.avatarFileId = oldAvatarFileId;
@@ -5519,6 +6312,7 @@
     },
 
     saveCroppedPhoto() {
+      if (!AuthService.isAuthenticated()) return;
       if (!this.activeMember) return;
       if (!this.image) {
         alert('Please select a photo before saving.');
@@ -5594,7 +6388,23 @@
     init() {
       this.modalEl = document.getElementById('member-detail-modal');
       this.containerEl = document.getElementById('member-detail-container');
-      if (!this.modalEl) return;
+      if (!this.modalEl || this.modalEl.dataset.bound === 'true') return;
+      this.modalEl.dataset.bound = 'true';
+
+      if (this.containerEl) {
+        // Stop click propagation on modal card (replaces inline onclick in index.html)
+        this.containerEl.addEventListener('click', (e) => e.stopPropagation());
+        this.containerEl.addEventListener('copy', (e) => {
+          if (this.containerEl.classList.contains('member-modal-public-readonly')) {
+            e.preventDefault();
+          }
+        });
+        this.containerEl.addEventListener('contextmenu', (e) => {
+          if (e.target.closest('.member-portrait-img, .member-portrait-shield, .member-portrait-fallback')) {
+            e.preventDefault();
+          }
+        });
+      }
 
       // Close button
       const closeBtn = this.modalEl.querySelector('[data-close="member-detail-modal"]');
@@ -5650,24 +6460,23 @@
       const isAdmin = AuthService.isAuthenticated();
 
       // 1. Left Column (Full Image - md:col-span-5): Uncropped vertical/rectangular portrait
-      // Strict anti-copy: draggable="false", oncontextmenu="return false;", pointer-events: none;
       const imgWrap = document.getElementById('member-modal-img-wrap');
       if (imgWrap) {
-        if (member.avatarUrl) {
+        const safeAvatarUrl = sanitizeUrl(member.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
+        if (safeAvatarUrl) {
           imgWrap.innerHTML = `
             <img 
-              src="${PublicRenderer.escapeHtml(member.avatarUrl)}" 
+              src="${PublicRenderer.escapeHtml(safeAvatarUrl)}" 
               alt="${PublicRenderer.escapeHtml(member.name)}" 
               class="member-portrait-img" 
               draggable="false" 
-              oncontextmenu="return false;"
               style="pointer-events: none;"
             />
-            <div class="member-portrait-shield" aria-hidden="true" oncontextmenu="return false;"></div>
+            <div class="member-portrait-shield" aria-hidden="true"></div>
           `;
         } else {
           imgWrap.innerHTML = `
-            <div class="member-portrait-fallback" oncontextmenu="return false;">
+            <div class="member-portrait-fallback">
               <div class="fallback-emblem-seal">${PublicRenderer.escapeHtml(member.avatar || member.name.substring(0, 2).toUpperCase())}</div>
               <div class="fallback-seal-name">${PublicRenderer.escapeHtml(member.name)}</div>
               <div class="fallback-seal-dept">${PublicRenderer.escapeHtml(member.badge || member.track || 'ISHMT TKMCE')}</div>
@@ -5721,7 +6530,6 @@
         }
         if (container) {
           container.classList.remove('member-modal-public-readonly', 'select-none');
-          container.removeAttribute('oncopy');
         }
       } else {
         if (adminEditor) {
@@ -5729,7 +6537,6 @@
         }
         if (container) {
           container.classList.add('member-modal-public-readonly', 'select-none');
-          container.setAttribute('oncopy', 'return false;');
         }
       }
 
@@ -5785,8 +6592,9 @@
     },
 
     open() {
+      if (!AuthService.isAuthenticated()) return;
       const blueprint = SiteStore.get();
-      if (!blueprint.pages[this.activePageSlug]) {
+      if (!Object.hasOwn(blueprint.pages, this.activePageSlug)) {
         this.activePageSlug = Object.keys(blueprint.pages)[0] || '/';
       }
 
@@ -5811,7 +6619,8 @@
       select.innerHTML = Object.keys(blueprint.pages).map(slug => {
         const page = blueprint.pages[slug];
         const isSelected = slug === this.activePageSlug ? 'selected' : '';
-        return `<option value="${slug}" ${isSelected}>${PublicRenderer.escapeHtml(page.title)} (${slug})</option>`;
+        const safeSlug = PublicRenderer.escapeHtml(slug);
+        return `<option value="${safeSlug}" ${isSelected}>${PublicRenderer.escapeHtml(page.title)} (${safeSlug})</option>`;
       }).join('');
     },
 
@@ -5820,7 +6629,9 @@
       if (!renderEl) return;
 
       const blueprint = SiteStore.get();
-      const page = blueprint.pages[this.activePageSlug] || { sections: [] };
+      const page = Object.hasOwn(blueprint.pages, this.activePageSlug)
+        ? blueprint.pages[this.activePageSlug]
+        : { sections: [] };
 
       renderEl.innerHTML = '';
 
@@ -5843,7 +6654,7 @@
             <div style="font-size: 3rem; margin-bottom: 1rem;">📄</div>
             <h3 style="font-size: 1.4rem; color: #1E293B; margin-bottom: 0.5rem;">This page has no sections</h3>
             <p style="font-size: 0.95rem; margin-bottom: 1.5rem;">Click below or use the sidebar to add your first content block.</p>
-            <button class="btn btn-primary" onclick="document.getElementById('btn-open-block-library').click()">+ Add Block</button>
+            <button type="button" class="btn btn-primary" data-studio-action="open-block-library">+ Add Block</button>
           </div>
         `);
         return;
@@ -5890,6 +6701,7 @@
       // Handle Toolbar Button Clicks
       toolbar.addEventListener('mousedown', (e) => {
         e.preventDefault(); // Prevent blur of the active editing element
+        if (!AuthService.isAuthenticated()) return;
         const btn = e.target.closest('.studio-tb-btn');
         if (!btn) return;
 
@@ -5897,10 +6709,27 @@
         if (cmd === 'bold' || cmd === 'italic' || cmd === 'underline' || cmd === 'removeFormat') {
           document.execCommand(cmd, false, null);
         } else if (cmd === 'crimson') {
-          document.execCommand('foreColor', false, '#8B1014');
+          document.execCommand('foreColor', false, '#8B0D1A');
         } else if (cmd === 'createLink') {
           const url = prompt('Enter destination link URL:', 'https://');
-          if (url) document.execCommand('createLink', false, url);
+          if (url) {
+            const safeHref = sanitizeUrl(url, { allowRelativeHash: true, allowMailto: true, fallback: '' });
+            if (!safeHref) {
+              App.showToast('Unsafe or invalid URL blocked.');
+              return;
+            }
+            document.execCommand('createLink', false, safeHref);
+            if (this.activeEditingEl) {
+              this.activeEditingEl.querySelectorAll('a').forEach(a => {
+                const validated = sanitizeUrl(a.getAttribute('href') || '', { allowRelativeHash: true, allowMailto: true });
+                a.setAttribute('href', validated);
+                a.setAttribute('rel', 'noopener noreferrer');
+                if (validated.startsWith('http://') || validated.startsWith('https://')) {
+                  a.setAttribute('target', '_blank');
+                }
+              });
+            }
+          }
         } else if (cmd === 'done') {
           if (this.activeEditingEl) {
             this.activeEditingEl.blur();
@@ -5930,6 +6759,16 @@
       if (!renderEl) return;
 
       renderEl.addEventListener('click', (e) => {
+        if (!AuthService.isAuthenticated()) return;
+
+        const openLibBtn = e.target.closest('[data-studio-action="open-block-library"]');
+        if (openLibBtn) {
+          e.preventDefault();
+          const modal = document.getElementById('block-library-modal');
+          if (modal) modal.classList.remove('hidden');
+          return;
+        }
+
         // 1. Direct editable text click
         const editEl = e.target.closest('[data-edit-path]');
         if (editEl) {
@@ -6261,6 +7100,7 @@
 
       // Typing (input) event in editable elements
       renderEl.addEventListener('input', (e) => {
+        if (!AuthService.isAuthenticated()) return;
         const editEl = e.target.closest('[data-edit-path]');
         if (!editEl) return;
 
@@ -6275,7 +7115,7 @@
           if (editEl.children.length === 0 || editEl.tagName === 'SPAN' || editEl.tagName === 'H1' || editEl.tagName === 'H2' || editEl.tagName === 'H3' || editEl.tagName === 'H4') {
             val = editEl.innerText.trim();
           } else {
-            val = editEl.innerHTML;
+            val = sanitizeInlineRichHtml(editEl.innerHTML);
           }
 
           const blueprint = SiteStore.get();
@@ -6290,6 +7130,7 @@
 
       // Blur event on editable elements
       renderEl.addEventListener('focusout', (e) => {
+        if (!AuthService.isAuthenticated()) return;
         const editEl = e.target.closest('[data-edit-path]');
         if (!editEl) return;
 
@@ -6301,7 +7142,13 @@
 
             const path = editEl.getAttribute('data-edit-path');
             if (path) {
-              const val = (editEl.children.length === 0) ? editEl.innerText.trim() : editEl.innerHTML;
+              let val;
+              if (editEl.children.length === 0) {
+                val = editEl.innerText.trim();
+              } else {
+                val = sanitizeInlineRichHtml(editEl.innerHTML);
+                editEl.innerHTML = val;
+              }
               const blueprint = SiteStore.get();
               setDeepValue(blueprint, path, val);
               SiteStore.save(blueprint, false);
@@ -6335,19 +7182,21 @@
         const isSelected = section.id === this.activeSectionId ? 'selected' : '';
         const titlePreview = (section.content && (section.content.title || section.content.heading)) || section.type;
         const isVisible = section.layout && section.layout.visible !== false;
+        const safeSecId = PublicRenderer.escapeHtml(section.id);
+        const safeType = PublicRenderer.escapeHtml(section.type);
 
         return `
-          <div class="section-outline-item ${isSelected}" data-section-id="${section.id}">
+          <div class="section-outline-item ${isSelected}" data-section-id="${safeSecId}">
             <div class="outline-left">
-              <span class="outline-badge">${section.type}</span>
+              <span class="outline-badge">${safeType}</span>
               <span class="outline-title" title="${PublicRenderer.escapeHtml(titlePreview)}">${PublicRenderer.escapeHtml(titlePreview)}</span>
             </div>
             <div class="outline-actions">
-              <button class="outline-btn btn-action-toggle-vis" data-section-id="${section.id}" title="Toggle Visibility">${isVisible ? '👁' : '🚫'}</button>
-              <button class="outline-btn btn-action-move-up" data-section-id="${section.id}" title="Move Up" ${index === 0 ? 'disabled style="opacity:0.3;"' : ''}>▲</button>
-              <button class="outline-btn btn-action-move-down" data-section-id="${section.id}" title="Move Down" ${index === page.sections.length - 1 ? 'disabled style="opacity:0.3;"' : ''}>▼</button>
-              <button class="outline-btn btn-action-duplicate" data-section-id="${section.id}" title="Duplicate Section">❐</button>
-              <button class="outline-btn btn-delete btn-action-delete" data-section-id="${section.id}" title="Delete Section">🗑</button>
+              <button class="outline-btn btn-action-toggle-vis" data-section-id="${safeSecId}" title="Toggle Visibility">${isVisible ? '👁' : '🚫'}</button>
+              <button class="outline-btn btn-action-move-up" data-section-id="${safeSecId}" title="Move Up" ${index === 0 ? 'disabled style="opacity:0.3;"' : ''}>▲</button>
+              <button class="outline-btn btn-action-move-down" data-section-id="${safeSecId}" title="Move Down" ${index === page.sections.length - 1 ? 'disabled style="opacity:0.3;"' : ''}>▼</button>
+              <button class="outline-btn btn-action-duplicate" data-section-id="${safeSecId}" title="Duplicate Section">❐</button>
+              <button class="outline-btn btn-delete btn-action-delete" data-section-id="${safeSecId}" title="Delete Section">🗑</button>
             </div>
           </div>
         `;
@@ -6365,15 +7214,16 @@
       pagesListEl.innerHTML = Object.keys(blueprint.pages).map(slug => {
         const page = blueprint.pages[slug];
         const isActive = slug === this.activePageSlug;
+        const safeSlug = PublicRenderer.escapeHtml(slug);
         return `
           <div class="section-outline-item ${isActive ? 'selected' : ''}">
             <div>
               <strong style="color: #FFFFFF; font-size: 0.9rem;">${PublicRenderer.escapeHtml(page.title)}</strong>
-              <div style="font-size: 0.75rem; color: var(--studio-text-muted);">${slug} • ${(page.sections || []).length} Sections</div>
+              <div style="font-size: 0.75rem; color: var(--studio-text-muted);">${safeSlug} • ${(page.sections || []).length} Sections</div>
             </div>
             <div class="outline-actions">
-              <button class="outline-btn btn-switch-page" data-page-slug="${slug}" title="Edit this Page">✎ Edit</button>
-              ${slug !== '/' ? `<button class="outline-btn btn-delete btn-delete-page" data-page-slug="${slug}" title="Delete Page">🗑</button>` : ''}
+              <button class="outline-btn btn-switch-page" data-page-slug="${safeSlug}" title="Edit this Page">✎ Edit</button>
+              ${slug !== '/' ? `<button class="outline-btn btn-delete btn-delete-page" data-page-slug="${safeSlug}" title="Delete Page">🗑</button>` : ''}
             </div>
           </div>
         `;
@@ -6385,7 +7235,7 @@
           <div class="section-outline-item" style="cursor: default;">
             <div>
               <strong style="color: #FFFFFF; font-size: 0.9rem;">${PublicRenderer.escapeHtml(item.label)}</strong>
-              <div style="font-size: 0.75rem; color: var(--studio-text-muted);">${item.path}</div>
+              <div style="font-size: 0.75rem; color: var(--studio-text-muted);">${PublicRenderer.escapeHtml(item.path)}</div>
             </div>
             <div class="outline-actions">
               <button class="outline-btn btn-nav-up" data-nav-idx="${idx}" title="Move Left/Up" ${idx === 0 ? 'disabled style="opacity:0.3;"' : ''}>▲</button>
@@ -6488,8 +7338,8 @@
             </div>
 
             <div style="display: flex; gap: 8px; margin-top: 1rem;">
-              <button type="button" class="btn btn-primary btn-block" onclick="document.querySelector('[data-action=\\'add-senior-member\\']').click()">+ Add Senior Member</button>
-              <button type="button" class="btn btn-secondary btn-block" onclick="document.querySelector('[data-action=\\'add-junior-member\\']').click()">+ Add Junior Track</button>
+              <button type="button" class="btn btn-primary btn-block" data-inspector-action="add-senior-member">+ Add Senior Member</button>
+              <button type="button" class="btn btn-secondary btn-block" data-inspector-action="add-junior-member">+ Add Junior Track</button>
             </div>
           </div>
 
@@ -6503,44 +7353,52 @@
               Senior Execom (${data.seniorExecom.length})
             </div>
             <div style="max-height: 240px; overflow-y: auto; padding-right: 4px; margin-bottom: 1.25rem;">
-              ${data.seniorExecom.map((m, idx) => `
+              ${data.seniorExecom.map((m, idx) => {
+                const safeAvatar = sanitizeUrl(m.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
+                const initials = PublicRenderer.escapeHtml(m.avatar || m.name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase());
+                return `
                 <div style="display: flex; align-items: center; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.08);">
                   <div style="display: flex; align-items: center; gap: 10px;">
                     <div style="width: 36px; height: 36px; border-radius: 50%; overflow: hidden; background: #1E293B; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.8rem; color: #FFFFFF; flex-shrink: 0; border: 1px solid rgba(255,255,255,0.15);">
-                      ${m.avatarUrl ? `<img src="${m.avatarUrl}" alt="${PublicRenderer.escapeHtml(m.name)}" style="width: 100%; height: 100%; object-fit: cover;">` : (m.avatar || m.name.split(' ').map(n=>n[0]).join('').slice(0,2).toUpperCase())}
+                      ${safeAvatar ? `<img src="${PublicRenderer.escapeHtml(safeAvatar)}" alt="${PublicRenderer.escapeHtml(m.name)}" style="width: 100%; height: 100%; object-fit: cover;">` : initials}
                     </div>
                     <div>
                       <div style="font-size: 0.85rem; font-weight: 600; color: #FFFFFF;">${PublicRenderer.escapeHtml(m.name)}</div>
                       <div style="font-size: 0.72rem; color: #94A3B8;">${PublicRenderer.escapeHtml(m.role)}</div>
                     </div>
                   </div>
-                  <button type="button" class="btn btn-sm btn-ghost btn-member-photo-trigger" data-member-type="senior" data-member-id="${m.id}" title="Upload / Adjust Photo">
-                    📷 ${m.avatarUrl ? 'Adjust' : 'Upload'}
+                  <button type="button" class="btn btn-sm btn-ghost btn-member-photo-trigger" data-member-type="senior" data-member-id="${PublicRenderer.escapeHtml(m.id)}" title="Upload / Adjust Photo">
+                    📷 ${safeAvatar ? 'Adjust' : 'Upload'}
                   </button>
                 </div>
-              `).join('')}
+              `;
+              }).join('')}
             </div>
 
             <div style="font-size: 0.78rem; text-transform: uppercase; font-weight: 700; color: #0284C7; margin-bottom: 0.5rem; letter-spacing: 0.05em;">
               Junior Execom (${data.juniorExecom.length})
             </div>
             <div style="max-height: 180px; overflow-y: auto; padding-right: 4px;">
-              ${data.juniorExecom.map((m, idx) => `
+              ${data.juniorExecom.map((m, idx) => {
+                const safeAvatar = sanitizeUrl(m.avatarUrl, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
+                const initials = PublicRenderer.escapeHtml(m.avatar || m.name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase());
+                return `
                 <div style="display: flex; align-items: center; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.08);">
                   <div style="display: flex; align-items: center; gap: 10px;">
                     <div style="width: 36px; height: 36px; border-radius: 50%; overflow: hidden; background: #1E293B; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.8rem; color: #FFFFFF; flex-shrink: 0; border: 1px solid rgba(255,255,255,0.15);">
-                      ${m.avatarUrl ? `<img src="${m.avatarUrl}" alt="${PublicRenderer.escapeHtml(m.name)}" style="width: 100%; height: 100%; object-fit: cover;">` : (m.avatar || m.name.split(' ').map(n=>n[0]).join('').slice(0,2).toUpperCase())}
+                      ${safeAvatar ? `<img src="${PublicRenderer.escapeHtml(safeAvatar)}" alt="${PublicRenderer.escapeHtml(m.name)}" style="width: 100%; height: 100%; object-fit: cover;">` : initials}
                     </div>
                     <div>
                       <div style="font-size: 0.85rem; font-weight: 600; color: #FFFFFF;">${PublicRenderer.escapeHtml(m.name)}</div>
                       <div style="font-size: 0.72rem; color: #94A3B8;">${PublicRenderer.escapeHtml(m.track || 'Junior Track')}</div>
                     </div>
                   </div>
-                  <button type="button" class="btn btn-sm btn-ghost btn-member-photo-trigger" data-member-type="junior" data-member-id="${m.id}" title="Upload / Adjust Photo">
-                    📷 ${m.avatarUrl ? 'Adjust' : 'Upload'}
+                  <button type="button" class="btn btn-sm btn-ghost btn-member-photo-trigger" data-member-type="junior" data-member-id="${PublicRenderer.escapeHtml(m.id)}" title="Upload / Adjust Photo">
+                    📷 ${safeAvatar ? 'Adjust' : 'Upload'}
                   </button>
                 </div>
-              `).join('')}
+              `;
+              }).join('')}
             </div>
           </div>
 
@@ -6689,10 +7547,10 @@
       }
 
       // 5. GENERIC HERO / GRID BLOCKS INSPECTOR
-      const secPath = `pages.${this.activePageSlug}.sections.${sectionId}.content`;
+      const secPath = PublicRenderer.escapeHtml(`pages.${this.activePageSlug}.sections.${sectionId}.content`);
       containerEl.innerHTML = `
         <div class="inspector-card">
-          <div class="inspector-card-title">Layout &amp; Structure (${type.toUpperCase()})</div>
+          <div class="inspector-card-title">Layout &amp; Structure (${PublicRenderer.escapeHtml(String(type).toUpperCase())})</div>
           
           <div class="form-group">
             <label>Container Width</label>
@@ -6748,7 +7606,22 @@
     },
 
     bindInspectorSync(containerEl) {
+      if (!containerEl || containerEl.dataset.bound === 'true') return;
+      containerEl.dataset.bound = 'true';
+
+      containerEl.addEventListener('click', (e) => {
+        if (!AuthService.isAuthenticated()) return;
+        const actionBtn = e.target.closest('[data-inspector-action]');
+        if (!actionBtn) return;
+        const action = actionBtn.getAttribute('data-inspector-action');
+        if (action === 'add-senior-member' || action === 'add-junior-member') {
+          const targetPlaceholder = document.querySelector(`[data-action="${action}"]`);
+          if (targetPlaceholder) targetPlaceholder.click();
+        }
+      });
+
       containerEl.addEventListener('input', (e) => {
+        if (!AuthService.isAuthenticated()) return;
         const input = e.target;
         const path = input.getAttribute('data-inspector-path');
         if (!path) return;
@@ -6762,7 +7635,7 @@
         const liveEl = document.querySelector(`.admin-live-render [data-edit-path="${path}"]`);
         if (liveEl) {
           if (liveEl.children.length === 0) liveEl.innerText = val;
-          else liveEl.innerHTML = val;
+          else liveEl.innerHTML = sanitizeInlineRichHtml(val);
         }
       });
     },
@@ -6824,6 +7697,7 @@
       // Block Template Selection
       document.querySelectorAll('.template-card').forEach(card => {
         card.addEventListener('click', () => {
+          if (!AuthService.isAuthenticated()) return;
           const blockType = card.getAttribute('data-block-type');
           this.addSectionToCurrentPage(blockType);
           document.getElementById('block-library-modal').classList.add('hidden');
@@ -6846,19 +7720,27 @@
 
       if (schemaModalBtn && schemaModal && jsonTextarea) {
         schemaModalBtn.addEventListener('click', () => {
+          if (!AuthService.isAuthenticated()) return;
           jsonTextarea.value = JSON.stringify(SiteStore.get(), null, 2);
           schemaModal.classList.remove('hidden');
         });
 
         document.getElementById('btn-copy-blueprint-json').addEventListener('click', () => {
+          if (!AuthService.isAuthenticated()) return;
           navigator.clipboard.writeText(jsonTextarea.value);
           App.showToast('Blueprint JSON copied to clipboard.');
         });
 
         document.getElementById('btn-apply-imported-json').addEventListener('click', () => {
+          if (!AuthService.isAuthenticated()) return;
           try {
             const parsed = JSON.parse(jsonTextarea.value);
-            SiteStore.save(parsed, true);
+            const validated = validateAndSanitizeBlueprint(parsed);
+            if (!validated) {
+              alert('Invalid blueprint structure: requires valid pages object, navigation array, and globalTheme object.');
+              return;
+            }
+            SiteStore.save(validated, true);
             schemaModal.classList.add('hidden');
             this.open();
             App.showToast('Master Blueprint JSON successfully updated!');
@@ -6868,6 +7750,7 @@
         });
 
         document.getElementById('btn-reset-default-blueprint').addEventListener('click', () => {
+          if (!AuthService.isAuthenticated()) return;
           if (confirm('Reset site blueprint to default ISHMT TKMCE structure? Custom edits will be restored to defaults.')) {
             SiteStore.resetToDefault();
             schemaModal.classList.add('hidden');
@@ -6882,10 +7765,10 @@
       const publishBtn = document.getElementById('btn-publish-live');
       if (publishBtn) {
         publishBtn.addEventListener('click', async () => {
+          if (!AuthService.isAuthenticated()) return;
           const bp = SiteStore.get();
-          SiteStore.save(bp, true, true);
-          await SiteStore.syncToCloud(bp);
-          App.showToast('🚀 Changes published live to all devices via Firebase!');
+          SiteStore.save(bp, true, false);
+          await SiteStore.syncToCloud(SiteStore.get());
         });
       }
 
@@ -6929,6 +7812,7 @@
         }
 
         document.getElementById('btn-save-theme').addEventListener('click', () => {
+          if (!AuthService.isAuthenticated()) return;
           const blueprint = SiteStore.get();
           if (!blueprint.globalTheme) blueprint.globalTheme = {};
 
@@ -6944,6 +7828,7 @@
         });
 
         document.getElementById('btn-reset-theme').addEventListener('click', () => {
+          if (!AuthService.isAuthenticated()) return;
           const blueprint = SiteStore.get();
           blueprint.globalTheme = deepClone(DEFAULT_BLUEPRINT.globalTheme);
           SiteStore.save(blueprint, true);
@@ -6954,6 +7839,7 @@
 
       // Delegate Section Actions (Move Up, Move Down, Delete, Duplicate, Edit)
       document.addEventListener('click', (e) => {
+        if (!AuthService.isAuthenticated()) return;
         // Outline Item Selection
         const outlineItem = e.target.closest('.section-outline-item');
         if (outlineItem && !e.target.closest('.outline-actions')) {
@@ -7045,8 +7931,9 @@
     },
 
     addSectionToCurrentPage(type) {
+      if (!AuthService.isAuthenticated()) return;
       const blueprint = SiteStore.get();
-      const page = blueprint.pages[this.activePageSlug];
+      const page = Object.hasOwn(blueprint.pages, this.activePageSlug) ? blueprint.pages[this.activePageSlug] : null;
       if (!page) return;
 
       if (!page.sections) page.sections = [];
@@ -7079,8 +7966,9 @@
     },
 
     moveSection(sectionId, dir) {
+      if (!AuthService.isAuthenticated()) return;
       const blueprint = SiteStore.get();
-      const page = blueprint.pages[this.activePageSlug];
+      const page = Object.hasOwn(blueprint.pages, this.activePageSlug) ? blueprint.pages[this.activePageSlug] : null;
       if (!page || !page.sections) return;
 
       const idx = page.sections.findIndex(s => s.id === sectionId);
@@ -7099,8 +7987,9 @@
     },
 
     duplicateSection(sectionId) {
+      if (!AuthService.isAuthenticated()) return;
       const blueprint = SiteStore.get();
-      const page = blueprint.pages[this.activePageSlug];
+      const page = Object.hasOwn(blueprint.pages, this.activePageSlug) ? blueprint.pages[this.activePageSlug] : null;
       if (!page || !page.sections) return;
 
       const idx = page.sections.findIndex(s => s.id === sectionId);
@@ -7120,8 +8009,9 @@
     },
 
     deleteSection(sectionId) {
+      if (!AuthService.isAuthenticated()) return;
       const blueprint = SiteStore.get();
-      const page = blueprint.pages[this.activePageSlug];
+      const page = Object.hasOwn(blueprint.pages, this.activePageSlug) ? blueprint.pages[this.activePageSlug] : null;
       if (!page || !page.sections) return;
 
       const secIndex = page.sections.findIndex(s => s.id === sectionId);
@@ -7137,8 +8027,9 @@
       this.renderInspector(null);
 
       const undoRestore = () => {
+        if (!AuthService.isAuthenticated()) return;
         const curBp = SiteStore.get();
-        const p = curBp.pages[this.activePageSlug];
+        const p = Object.hasOwn(curBp.pages, this.activePageSlug) ? curBp.pages[this.activePageSlug] : null;
         if (p && p.sections) {
           p.sections.splice(secIndex, 0, deletedSection);
           SiteStore.save(curBp, true);
@@ -7156,8 +8047,9 @@
     },
 
     toggleSectionVisibility(sectionId) {
+      if (!AuthService.isAuthenticated()) return;
       const blueprint = SiteStore.get();
-      const page = blueprint.pages[this.activePageSlug];
+      const page = Object.hasOwn(blueprint.pages, this.activePageSlug) ? blueprint.pages[this.activePageSlug] : null;
       if (!page || !page.sections) return;
 
       const sec = page.sections.find(s => s.id === sectionId);
@@ -7172,6 +8064,7 @@
     },
 
     moveNav(idx, dir) {
+      if (!AuthService.isAuthenticated()) return;
       const blueprint = SiteStore.get();
       const newIdx = idx + dir;
       if (newIdx < 0 || newIdx >= blueprint.navigation.length) return;
@@ -7193,8 +8086,8 @@
     currentRoute: '/',
 
     init() {
-      AuthService.init();
       SiteStore.init();
+      AuthService.init();
       AdminStudio.init();
       PhotoCropper.init();
       MemberDetailModal.init();
@@ -7370,10 +8263,15 @@
       if (publicView) publicView.classList.remove('hidden');
       if (headerBar) headerBar.classList.remove('hidden');
 
-      PublicRenderer.render(route);
+      const cleanRoute = route.split('?')[0] || '/';
+      const blueprint = SiteStore.get();
+      const pagesMap = (blueprint && blueprint.pages && typeof blueprint.pages === 'object') ? blueprint.pages : {};
+      const safeRoute = Object.hasOwn(pagesMap, cleanRoute) ? route : '/';
+
+      PublicRenderer.render(safeRoute);
 
       // If direct navigation to a sub-route (e.g. #/team, #/events, #/gallery, #/contact), dock instantly so users see content without delay
-      const isSubRoute = route !== '/' && route !== '';
+      const isSubRoute = cleanRoute !== '/' && cleanRoute !== '';
       if (isInitial && !IntroMotion.hasPlayedIntro && !isSubRoute) {
         IntroMotion.play();
       } else {
@@ -7433,8 +8331,6 @@
               displayErr = 'This administrator account has been disabled by security policy.';
             } else if (err.code === 'auth/network-request-failed') {
               displayErr = 'Network connectivity error. Please check your internet connection.';
-            } else if (err.message) {
-              displayErr = err.message;
             }
 
             if (errorMsg) {
@@ -7479,20 +8375,23 @@
         clearTimeout(window.__toast_timer);
       }
 
+      toast.innerHTML = '';
       if (undoAction && typeof undoAction === 'function') {
-        toast.innerHTML = `
-          <span>${message}</span>
-          <button type="button" class="toast-undo-btn" id="toast-undo-action-btn">↩️ Undo (Ctrl+Z)</button>
-        `;
-        const undoBtn = toast.querySelector('#toast-undo-action-btn');
-        if (undoBtn) {
-          undoBtn.addEventListener('click', () => {
-            UndoManager.undo();
-            toast.classList.remove('active');
-          });
-        }
+        const msgSpan = document.createElement('span');
+        msgSpan.textContent = message == null ? '' : String(message);
+        const undoBtn = document.createElement('button');
+        undoBtn.type = 'button';
+        undoBtn.className = 'toast-undo-btn';
+        undoBtn.id = 'toast-undo-action-btn';
+        undoBtn.textContent = '↩️ Undo (Ctrl+Z)';
+        undoBtn.addEventListener('click', () => {
+          UndoManager.undo();
+          toast.classList.remove('active');
+        });
+        toast.appendChild(msgSpan);
+        toast.appendChild(undoBtn);
       } else {
-        toast.textContent = message;
+        toast.textContent = message == null ? '' : String(message);
       }
 
       toast.classList.add('active');

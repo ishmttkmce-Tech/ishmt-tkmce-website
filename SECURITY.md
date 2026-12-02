@@ -16,27 +16,54 @@
 
 ## 2. Database Security Rules
 
-### A. Firebase Realtime Database Rules (Current Setup)
-Paste the following JSON rules into **Firebase Console > Realtime Database > Rules**:
+### A. Firebase Realtime Database Rules (`database.rules.json`)
+Paste or deploy the rules from `database.rules.json` into **Firebase Console > Realtime Database > Rules**:
 
 ```json
 {
   "rules": {
     "ishmt_master_blueprint": {
       ".read": true,
-      ".write": "auth != null"
+      ".write": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
+      ".validate": "newData.isString() && newData.val().length <= 5000000"
+    },
+    "admins": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": false
+      }
+    },
+    "gallery_engagement": {
+      ".read": true,
+      "$postId": {
+        "likes": {
+          ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && (newData.val() === 0 || newData.val() === 1)) || (data.exists() && (newData.val() === data.val() + 1 || newData.val() === data.val() - 1))",
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "comments": {
+          "$commentId": {
+            ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && newData.exists())",
+            ".validate": "newData.hasChildren(['id', 'name', 'text', 'timestamp']) && newData.child('id').isString() && newData.child('id').val().length > 0 && newData.child('id').val().length <= 100 && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 40 && newData.child('text').isString() && newData.child('text').val().length >= 1 && newData.child('text').val().length <= 240 && newData.child('timestamp').isString() && newData.child('timestamp').val().length > 0 && newData.child('timestamp').val().length <= 64",
+            "$other": {
+              ".validate": false
+            }
+          }
+        }
+      }
     }
   }
 }
 ```
 
-- **Public Access (`.read: true`)**: Any visitor on phone, tablet, or PC can read the published site data, events, and gallery.
-- **Admin Access (`.write: "auth != null"`)**: Only authenticated administrators with a valid Firebase user session can modify, insert, or delete data. Direct unauthorized API requests or curl commands will receive HTTP 401 Permission Denied.
+- **Public Blueprint Read (`.read: true` on `ishmt_master_blueprint`)**: Any visitor on phone, tablet, or PC can read the published site data, events, and gallery.
+- **Strict Admin Blueprint Write**: Only authenticated administrators with a verified email (`auth.token.email_verified === true`) AND either the Firebase custom claim `admin: true` or an entry in `/admins/<uid>: true` can write `ishmt_master_blueprint`, capped at 5 MB string payload.
+- **Locked Admin Allowlist (`/admins/$uid`)**: Users may read only their own entry; client writes are completely blocked (managed only via Firebase Console or Admin SDK).
+- **Public Gallery Engagement (`gallery_engagement`)**: Visitors can read engagement counts/comments, increment/decrement post `likes` by 1 (non-negative), and append validated comments (`name` 1–40 chars, `text` 1–240 chars); only verified admins can edit or delete existing comments.
 
 ---
 
 ### B. Cloud Firestore Security Rules (If Using Firestore)
-Paste the following rules into **Firebase Console > Firestore Database > Rules**:
+If Cloud Firestore is enabled in Firebase Console, ensure writes require verified admin status:
 
 ```javascript
 rules_version = '2';
@@ -44,67 +71,38 @@ service cloud.firestore {
   match /databases/{database}/documents {
     match /ishmt_site/{docId} {
       allow read: if true;
-      allow write: if request.auth != null;
+      allow write: if request.auth != null
+        && request.auth.token.email_verified == true
+        && request.auth.token.admin == true;
     }
   }
 }
 ```
 
----
-
-### C. Supabase Row Level Security (SQL Snippet)
-If migrating to Supabase PostgreSQL, run this script in the **Supabase SQL Editor**:
-
-```sql
--- 1. Enable Row Level Security (RLS) on tables
-ALTER TABLE events ENABLE ROW LEVEL SECURITY;
-ALTER TABLE gallery ENABLE ROW LEVEL SECURITY;
-ALTER TABLE site_blueprint ENABLE ROW LEVEL SECURITY;
-
--- 2. Public Read Policies (SELECT)
-CREATE POLICY "Public Read Events" ON events 
-  FOR SELECT USING (true);
-
-CREATE POLICY "Public Read Gallery" ON gallery 
-  FOR SELECT USING (true);
-
-CREATE POLICY "Public Read Blueprint" ON site_blueprint 
-  FOR SELECT USING (true);
-
--- 3. Authenticated Admin Policies (INSERT, UPDATE, DELETE)
-CREATE POLICY "Admin Full Access Events" ON events 
-  FOR ALL 
-  TO authenticated 
-  USING (true) 
-  WITH CHECK (true);
-
-CREATE POLICY "Admin Full Access Gallery" ON gallery 
-  FOR ALL 
-  TO authenticated 
-  USING (true) 
-  WITH CHECK (true);
-
-CREATE POLICY "Admin Full Access Blueprint" ON site_blueprint 
-  FOR ALL 
-  TO authenticated 
-  USING (true) 
-  WITH CHECK (true);
-```
+> **Note**: Supabase PostgreSQL is **not active** in this project (all cloud persistence runs through Firebase RTDB/Firestore and Vercel KV / Upstash Redis).
 
 ---
 
-## 3. How to Create an Admin User in Firebase
+## 3. How to Create & Authorize an Admin User in Firebase
 1. Open the [Firebase Console](https://console.firebase.google.com/).
 2. Select your project: **`ishmt-tkmce`**.
-3. In the left navigation menu, click **Authentication**.
-4. In the **Sign-in method** tab, ensure **Email/Password** is enabled.
-5. In the **Users** tab, click **Add user**.
-6. Enter the Administrator Email (e.g. `admin@tkmce.ac.in`) and a strong, unique Master Password.
-7. Click **Add user**. You can now log into `https://ishmt-tkmce-website.vercel.app/#/login` with these credentials.
+3. In **Authentication > Sign-in method**, ensure **Email/Password** is enabled and public self-registration is disabled.
+4. In **Authentication > Users**, click **Add user** and enter the Administrator Email (e.g. `ishmt@tkmce.ac.in`) and a strong, unique Master Password, ensuring the email is marked **verified**.
+5. Authorize the user for admin access in **both** layers:
+   - **Backend API (`/api/site-data`)**: Set the `admin: true` custom claim on the Firebase user OR add their email to the `ADMIN_ALLOWED_EMAILS` environment variable in Vercel (comma-separated, case-insensitive).
+   - **Realtime Database (`database.rules.json`)**: Either set the `admin: true` custom claim on the user's token OR add `/admins/<uid>: true` in Firebase Realtime Database.
+6. Log in at `https://ishmt-tkmce-website.vercel.app/#/login` with these credentials.
 
 ---
 
-## 4. API Key & Environment Variable Audit
-- **Client-Side Keys**: Firebase configuration (`apiKey`, `authDomain`, `projectId`, `appId`, `databaseURL`) in `main.js` are public client identifiers. They identify the Firebase project to Google APIs and are safe to expose because backend data security is enforced by Firebase Auth and Database Rules.
-- **Server-Side Secrets**: SMTP passwords, Resend email keys, and Vercel KV REST tokens are located strictly in `.env` and are never bundled into client scripts.
-- **Serverless API Protection**: `/api/site-data` enforces `Authorization` bearer token checks for all incoming `POST` data mutations.
+## 4. API Key, Endpoint Authorization & Security Headers Audit
+- **Client-Side Keys**: Firebase configuration (`apiKey`, `authDomain`, `projectId`, `appId`, `databaseURL`) in `main.js` are public client identifiers. They identify the Firebase project to Google APIs and are safe to expose because backend data security is enforced by Firebase Auth, Database Rules, and server-side JWT verification.
+- **Server-Side Secrets**: SMTP credentials, Resend email keys, Vercel KV / Upstash Redis REST tokens (`KV_REST_API_*` / `UPSTASH_REDIS_REST_*`), `ADMIN_ALLOWED_EMAILS`, and `ALLOWED_ORIGINS` live strictly in `.env` / Vercel Environment Variables and are never bundled into client scripts.
+- **Serverless API Protection (`/api/site-data`)**:
+  - `POST /api/site-data` requires an `Authorization: Bearer <idToken>` header and cryptographically verifies the Firebase JWT ID token using `node:crypto` (`RS256`) against Google's official Firebase X.509 certificates (`securetoken.google.com/ishmt-tkmce`, checking `aud`, `iss`, `sub`, `exp`, `iat`, `auth_time`, and `email_verified === true`).
+  - Admin authorization requires `payload.admin === true` custom claim **or** a match in `ADMIN_ALLOWED_EMAILS` (returning `403 Forbidden` otherwise).
+  - Enforces a 2 MiB body size cap, structural blueprint schema validation, per-IP/admin rate limiting (`60 req / 60s`), and explicit `ALLOWED_ORIGINS` CORS checking.
+- **Contact Endpoint Protection (`/api/contact`)**:
+  - HTML-escapes all user fields (`escapeHtml`) before email rendering, enforces strict field length / payload size caps (`16 KiB`), honeypot + minimum form render timing checks, and multi-tier rate limiting (per-IP, per-email, and daily circuit breaker).
+- **HTTP Security Headers (`vercel.json`)**:
+  - Enforces strict `Content-Security-Policy` (no `'unsafe-inline'` in `script-src`, `frame-ancestors 'none'`, `object-src 'none'`), `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy`, and `Cache-Control: no-store` on `/api/*`.
