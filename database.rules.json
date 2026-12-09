@@ -36,7 +36,12 @@
       ".read": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
       "$commentId": {
         ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && newData.exists() && auth != null && auth.token.email_verified === true && root.child('gallery_settings').child('commentsEnabled').val() !== false && !root.child('blocked_commenters').child(auth.uid).exists() && newData.child('uid').val() === auth.uid && newData.child('email').val() === auth.token.email)",
-        ".validate": "newData.hasChildren(['uid', 'email', 'name', 'postId', 'createdAt']) && newData.child('uid').isString() && newData.child('uid').val().length > 0 && newData.child('uid').val().length <= 128 && newData.child('email').isString() && newData.child('email').val().length >= 3 && newData.child('email').val().length <= 254 && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 60 && newData.child('postId').isString() && newData.child('postId').val().length > 0 && newData.child('postId').val().length <= 100 && newData.child('createdAt').isString() && newData.child('createdAt').val().length > 0 && newData.child('createdAt').val().length <= 64",
+        ".validate": "newData.hasChildren(['uid', 'email', 'name', 'postId', 'createdAt'])",
+        "uid": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 128" },
+        "email": { ".validate": "newData.isString() && newData.val().length >= 3 && newData.val().length <= 254" },
+        "name": { ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 60" },
+        "postId": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 100" },
+        "createdAt": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64" },
         "$other": {
           ".validate": false
         }
@@ -49,10 +54,17 @@
           ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && (newData.val() === 0 || newData.val() === 1)) || (data.exists() && (newData.val() === data.val() + 1 || newData.val() === data.val() - 1))",
           ".validate": "newData.isNumber() && newData.val() >= 0"
         },
-      "comments": {
+        "comments": {
           "$commentId": {
             ".write": "(auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)) || (!data.exists() && newData.exists() && auth != null && auth.token.email_verified === true && root.child('gallery_settings').child('commentsEnabled').val() !== false && !root.child('blocked_commenters').child(auth.uid).exists() && root.child('comment_audit').child($commentId).child('uid').val() === auth.uid && newData.child('uid').val() === auth.uid && (root.child('gallery_settings').child('requireApproval').val() !== true || newData.child('status').val() === 'pending'))",
-            ".validate": "newData.hasChildren(['id', 'uid', 'name', 'text', 'timestamp', 'createdAt', 'status']) && newData.child('id').isString() && newData.child('id').val().length > 0 && newData.child('id').val().length <= 100 && newData.child('uid').isString() && newData.child('uid').val().length > 0 && newData.child('uid').val().length <= 128 && newData.child('name').isString() && newData.child('name').val().length >= 1 && newData.child('name').val().length <= 60 && newData.child('text').isString() && newData.child('text').val().length >= 2 && newData.child('text').val().length <= 240 && !newData.child('text').val().matches(/.*(https?:\\/\\/|www\\.).*/i) && newData.child('timestamp').isString() && newData.child('timestamp').val().length > 0 && newData.child('timestamp').val().length <= 64 && newData.child('createdAt').isString() && newData.child('createdAt').val().length > 0 && newData.child('createdAt').val().length <= 64 && (newData.child('status').val() === 'approved' || newData.child('status').val() === 'pending')",
+            ".validate": "newData.hasChildren(['id', 'uid', 'name', 'text', 'timestamp', 'createdAt', 'status'])",
+            "id": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 100" },
+            "uid": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 128" },
+            "name": { ".validate": "newData.isString() && newData.val().length >= 1 && newData.val().length <= 60" },
+            "text": { ".validate": "newData.isString() && newData.val().length >= 2 && newData.val().length <= 240 && !newData.val().matches(/.*(https?:\\/\\/|www\\.).*/i)" },
+            "timestamp": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64" },
+            "createdAt": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64" },
+            "status": { ".validate": "newData.val() === 'approved' || newData.val() === 'pending'" },
             "$other": {
               ".validate": false
             }
@@ -84,7 +96,16 @@
       "$eventId": {
         "$regId": {
           ".write": "(!data.exists() && newData.exists()) || (auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true))",
-          ".validate": "newData.hasChildren(['id', 'Timestamp', 'Full_Name', 'Email', 'Phone', 'Is_Member', 'Member_ID', 'Fee', 'Transaction_ID']) && newData.child('id').isString() && newData.child('Full_Name').isString() && newData.child('Full_Name').val().length >= 2 && newData.child('Full_Name').val().length <= 100 && newData.child('Email').isString() && newData.child('Email').val().length >= 3 && newData.child('Email').val().length <= 254 && newData.child('Phone').isString() && newData.child('Phone').val().length >= 7 && newData.child('Phone').val().length <= 25 && (newData.child('Is_Member').val() === 'Yes' || newData.child('Is_Member').val() === 'No') && newData.child('Member_ID').isString() && newData.child('Member_ID').val().length <= 24 && (newData.child('Is_Member').val() === 'No' || newData.child('Member_ID').val().length >= 5) && newData.child('Fee').isNumber() && newData.child('Fee').val() >= 0 && newData.child('Transaction_ID').isString() && newData.child('Transaction_ID').val().length >= 4 && newData.child('Transaction_ID').val().length <= 100",
+          ".validate": "newData.hasChildren(['id', 'Timestamp', 'Full_Name', 'Email', 'Phone', 'Is_Member', 'Fee', 'Transaction_ID']) && (newData.child('Is_Member').val() === 'No' || (newData.child('Member_ID').isString() && newData.child('Member_ID').val().length >= 5))",
+          "id": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 100" },
+          "Timestamp": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64" },
+          "Full_Name": { ".validate": "newData.isString() && newData.val().length >= 2 && newData.val().length <= 100" },
+          "Email": { ".validate": "newData.isString() && newData.val().length >= 3 && newData.val().length <= 254" },
+          "Phone": { ".validate": "newData.isString() && newData.val().length >= 7 && newData.val().length <= 25" },
+          "Is_Member": { ".validate": "newData.val() === 'Yes' || newData.val() === 'No'" },
+          "Member_ID": { ".validate": "newData.isString() && newData.val().length <= 24" },
+          "Fee": { ".validate": "newData.isNumber() && newData.val() >= 0" },
+          "Transaction_ID": { ".validate": "newData.isString() && newData.val().length >= 4 && newData.val().length <= 100" },
           "$other": {
             ".validate": false
           }
