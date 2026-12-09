@@ -237,7 +237,7 @@ const headerKeys = rootHeaders.map(h => h.key);
   assert(headerKeys.includes(k), `vercel.json defines security header: ${k}`);
 });
 const cspValue = rootHeaders.find(h => h.key === 'Content-Security-Policy')?.value || '';
-assert(cspValue.includes('https://*.firebasedatabase.app') && cspValue.includes('frame-src'), 'vercel.json CSP allows Firebase RTDB (*.firebasedatabase.app) and Google Maps frame-src');
+assert(cspValue.includes('https://ishmt-tkmce-default-rtdb.asia-southeast1.firebasedatabase.app') && cspValue.includes('frame-src'), 'vercel.json CSP pins exact Firebase RTDB origin and Google Maps frame-src');
 
 const siteDataApiContent = fs.readFileSync(siteDataApiPath, 'utf-8');
 assert(!siteDataApiContent.includes('x-admin-auth'), 'api/site-data.js removed unverified x-admin-auth header bypass');
@@ -295,6 +295,9 @@ assert(
   && Boolean(dbRules.rules?.event_registrations),
   'database.rules.json defines member_registry, event_pricing, event_member_claims, and event_registrations rules'
 );
+assert(jsContent.includes('function sanitizeThemeCssValue'), 'main.js validates globalTheme CSS values');
+assert(jsContent.includes('_clearSensitiveSessionCacheAndDom'), 'main.js wipes sensitive admin caches and DOM on logout');
+assert(dbRules.rules?.event_registrations?.['$eventId']?.['$regId']?.['.validate']?.includes('deadlineMs') && dbRules.rules?.event_registrations?.['$eventId']?.['$regId']?.['.validate']?.includes("child('regId')"), 'database.rules.json enforces server-side deadlineMs and 1:1 regId Member ID claim binding');
 
 console.log('\n----------------------------------------');
 if (errors.length === 0) {

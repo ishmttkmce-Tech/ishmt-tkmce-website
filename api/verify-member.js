@@ -9,7 +9,8 @@
 
 const FIREBASE_RTDB_URL = 'https://ishmt-tkmce-default-rtdb.asia-southeast1.firebasedatabase.app';
 const DEFAULT_ALLOWED_ORIGIN = 'https://ishmt-tkmce-website.vercel.app';
-const RATE_LIMIT_MAX = 40;
+const MAX_BODY_BYTES = 16 * 1024;
+const RATE_LIMIT_MAX = 20;
 const RATE_LIMIT_WINDOW_SEC = 300; // 5 minutes
 const memoryRateLimits = new Map();
 
@@ -79,22 +80,22 @@ function getClientIp(req) {
 function isOriginAllowed(origin, req) {
   if (!origin) return true;
   if (typeof origin !== 'string') return false;
-  const normalized = origin.trim().replace(/\/+$/, '');
+  const normalized = origin.trim().replace(/\/+$/, '').toLowerCase();
   const reqHost = req && (req.headers['x-forwarded-host'] || req.headers.host);
   if (reqHost) {
     try {
       const originUrl = new URL(normalized);
-      const allowedHost = String(reqHost).split(',')[0].trim();
+      const allowedHost = String(reqHost).split(',')[0].trim().toLowerCase().replace(/:443$/, '');
       if (originUrl.protocol === 'https:' && originUrl.host === allowedHost) return true;
     } catch {}
   }
   const envOrigins = (process.env.ALLOWED_ORIGINS || '')
     .split(',')
-    .map(o => o.trim().replace(/\/+$/, ''))
+    .map(o => o.trim().replace(/\/+$/, '').toLowerCase())
     .filter(Boolean);
   const allowlist = new Set([DEFAULT_ALLOWED_ORIGIN, ...envOrigins]);
   if (allowlist.has(normalized)) return true;
-  const isProd = process.env.NODE_ENV === 'production' || process.env.VERCEL_ENV === 'production';
+  const isProd = process.env.VERCEL_ENV === 'production';
   if (!isProd && /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/.test(normalized)) return true;
   return false;
 }
@@ -113,6 +114,40 @@ function checkMemoryRateLimit(key, limit, windowSec) {
   }
   entry.count += 1;
   return { allowed: entry.count <= limit, retryAfter: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+}
+
+async function checkRateLimit(key, limit, windowSec) {
+  const kvUrl = process.env.KV_REST_API_URL || process.env.UPSTASH_REDIS_REST_URL;
+  const kvToken = process.env.KV_REST_API_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN;
+  if (kvUrl && kvToken) {
+    try {
+      const pipeRes = await fetch(`${kvUrl}/pipeline`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${kvToken}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify([
+          ['INCR', key],
+          ['EXPIRE', key, windowSec, 'NX'],
+          ['TTL', key]
+        ]),
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(2500) : undefined
+      });
+      if (pipeRes.ok) {
+        const results = await pipeRes.json();
+        const count = Number(results?.[0]?.result);
+        const ttl = Number(results?.[2]?.result);
+        if (Number.isFinite(count)) {
+          return {
+            allowed: count <= limit,
+            retryAfter: Number.isFinite(ttl) && ttl > 0 ? ttl : windowSec
+          };
+        }
+      }
+    } catch {}
+  }
+  return checkMemoryRateLimit(key, limit, windowSec);
 }
 
 function maskMemberName(name) {
@@ -140,8 +175,13 @@ async function handler(req, res) {
   if (req.method === 'OPTIONS') return res.status(200).end();
   if (req.method !== 'POST') return res.status(405).json({ valid: false, error: 'Method Not Allowed' });
 
+  const contentLength = Number(req.headers['content-length']);
+  if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+    return res.status(413).json({ valid: false, error: 'Payload too large.' });
+  }
+
   const ip = getClientIp(req);
-  const limit = checkMemoryRateLimit(`rl:verifymember:${ip}`, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_SEC);
+  const limit = await checkRateLimit(`rl:verifymember:${ip}`, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_SEC);
   if (!limit.allowed) {
     res.setHeader('Retry-After', String(limit.retryAfter));
     return res.status(429).json({ valid: false, error: 'Too many verification attempts. Please wait a few minutes.' });
@@ -149,6 +189,9 @@ async function handler(req, res) {
 
   let body = req.body;
   if (typeof body === 'string') {
+    if (Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES) {
+      return res.status(413).json({ valid: false, error: 'Payload too large.' });
+    }
     try { body = JSON.parse(body); } catch { return res.status(400).json({ valid: false, error: 'Invalid JSON.' }); }
   }
 

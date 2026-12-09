@@ -85,12 +85,13 @@
       ".read": true,
       ".write": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
       "$eventId": {
-        ".validate": "newData.hasChildren(['status', 'registrationMode', 'baseFee', 'memberFee', 'oneDiscountPerMember'])",
+        ".validate": "newData.hasChildren(['status', 'registrationMode', 'baseFee', 'memberFee', 'oneDiscountPerMember', 'deadlineMs'])",
         "status": { ".validate": "newData.val() === 'Upcoming' || newData.val() === 'Completed'" },
         "registrationMode": { ".validate": "newData.val() === 'builtin' || newData.val() === 'external'" },
         "baseFee": { ".validate": "newData.isNumber() && newData.val() >= 0" },
         "memberFee": { ".validate": "newData.isNumber() && newData.val() >= 0" },
         "oneDiscountPerMember": { ".validate": "newData.isBoolean()" },
+        "deadlineMs": { ".validate": "newData.isNumber() && newData.val() >= 0" },
         "$other": { ".validate": false }
       }
     },
@@ -98,8 +99,11 @@
       "$eventId": {
         "$memberId": {
           ".read": true,
-          ".write": "(!data.exists() && newData.exists() && root.child('member_registry').child($memberId).child('status').val() === 'Active' && root.child('event_pricing').child($eventId).child('status').val() === 'Upcoming') || (auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true))",
-          ".validate": "newData.isBoolean() || (newData.hasChildren(['claimedAt']) && newData.child('claimedAt').isString())"
+          ".write": "(!data.exists() && newData.exists() && root.child('member_registry').child($memberId).child('status').val() === 'Active' && root.child('event_pricing').child($eventId).child('status').val() === 'Upcoming' && root.child('event_pricing').child($eventId).child('registrationMode').val() !== 'external' && (root.child('event_pricing').child($eventId).child('deadlineMs').val() === 0 || now <= root.child('event_pricing').child($eventId).child('deadlineMs').val())) || (auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true))",
+          ".validate": "newData.hasChildren(['claimedAt', 'regId'])",
+          "claimedAt": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64" },
+          "regId": { ".validate": "newData.isString() && newData.val().matches(/^reg-[0-9]+-[a-z0-9]{4,8}$/)" },
+          "$other": { ".validate": false }
         }
       }
     },
@@ -109,7 +113,7 @@
       "$eventId": {
         "$regId": {
           ".write": "(!data.exists() && newData.exists()) || (auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true))",
-          ".validate": "$regId.matches(/^reg-[0-9]+-[a-z0-9]{4,8}$/) && newData.hasChildren(['id', 'Timestamp', 'Full_Name', 'Email', 'Phone', 'Is_Member', 'Fee', 'Transaction_ID']) && root.child('event_pricing').child($eventId).child('status').val() === 'Upcoming' && root.child('event_pricing').child($eventId).child('registrationMode').val() !== 'external' && ((newData.child('Is_Member').val() === 'No' && newData.child('Fee').val() === root.child('event_pricing').child($eventId).child('baseFee').val()) || (newData.child('Is_Member').val() === 'Yes' && newData.child('Member_ID').isString() && root.child('member_registry').child(newData.child('Member_ID').val()).child('status').val() === 'Active' && newData.child('Fee').val() === root.child('event_pricing').child($eventId).child('memberFee').val() && (root.child('event_pricing').child($eventId).child('oneDiscountPerMember').val() === false || !root.child('event_member_claims').child($eventId).child(newData.child('Member_ID').val()).exists())))",
+          ".validate": "$regId.matches(/^reg-[0-9]+-[a-z0-9]{4,8}$/) && newData.hasChildren(['id', 'Timestamp', 'Full_Name', 'Email', 'Phone', 'Is_Member', 'Fee', 'Transaction_ID']) && root.child('event_pricing').child($eventId).child('status').val() === 'Upcoming' && root.child('event_pricing').child($eventId).child('registrationMode').val() !== 'external' && (root.child('event_pricing').child($eventId).child('deadlineMs').val() === 0 || now <= root.child('event_pricing').child($eventId).child('deadlineMs').val()) && ((newData.child('Is_Member').val() === 'No' && newData.child('Fee').val() === root.child('event_pricing').child($eventId).child('baseFee').val()) || (newData.child('Is_Member').val() === 'Yes' && newData.child('Member_ID').isString() && root.child('member_registry').child(newData.child('Member_ID').val()).child('status').val() === 'Active' && newData.child('Fee').val() === root.child('event_pricing').child($eventId).child('memberFee').val() && root.child('event_member_claims').child($eventId).child(newData.child('Member_ID').val()).child('regId').val() === $regId))",
           "id": { ".validate": "newData.isString() && newData.val() === $regId && newData.val().length <= 100" },
           "Timestamp": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64" },
           "Full_Name": { ".validate": "newData.isString() && newData.val().length >= 2 && newData.val().length <= 100" },

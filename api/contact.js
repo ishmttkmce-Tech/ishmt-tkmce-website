@@ -13,7 +13,7 @@ const MIN_MESSAGE_LEN = 5;
 const MAX_MESSAGE_LEN = 4000;
 const MIN_FORM_DURATION_MS = 1500;
 
-const IP_RATE_LIMIT_MAX = 60;
+const IP_RATE_LIMIT_MAX = 15;
 const IP_RATE_LIMIT_WINDOW_SEC = 600; // 10 min
 const EMAIL_RATE_LIMIT_MAX = 3;
 const EMAIL_RATE_LIMIT_WINDOW_SEC = 600; // 10 min
@@ -145,14 +145,16 @@ async function checkRateLimit(key, limit, windowSec) {
         },
         body: JSON.stringify([
           ['INCR', key],
+          ['EXPIRE', key, windowSec, 'NX'],
           ['TTL', key]
-        ])
+        ]),
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(2500) : undefined
       });
 
       if (pipeRes.ok) {
         const results = await pipeRes.json();
         const count = Number(results?.[0]?.result);
-        const ttl = Number(results?.[1]?.result);
+        const ttl = Number(results?.[2]?.result);
 
         if (Number.isFinite(count)) {
           if (!Number.isFinite(ttl) || ttl < 0) {
@@ -412,6 +414,7 @@ async function handler(req, res) {
       try {
         const response = await fetch('https://api.resend.com/emails', {
           method: 'POST',
+          signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined,
           headers: {
             Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
             'Content-Type': 'application/json'
@@ -461,6 +464,8 @@ async function handler(req, res) {
           host: process.env.SMTP_HOST,
           port: parseInt(process.env.SMTP_PORT || '587', 10),
           secure: process.env.SMTP_SECURE === 'true',
+          connectionTimeout: 8000,
+          socketTimeout: 8000,
           auth: {
             user: process.env.SMTP_USER,
             pass: process.env.SMTP_PASS

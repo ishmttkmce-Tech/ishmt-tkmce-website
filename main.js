@@ -387,9 +387,14 @@
       return allowRelativeHash ? cleaned : fallback;
     }
 
+    if (cleaned.includes('\\')) {
+      return fallback;
+    }
+
     if (cleaned.startsWith('/') && !cleaned.startsWith('//')) {
       try {
-        new URL(cleaned, 'https://ishmt-tkmce.invalid');
+        const testParsed = new URL(cleaned, 'https://ishmt-tkmce.invalid');
+        if (testParsed.origin !== 'https://ishmt-tkmce.invalid') return fallback;
         return cleaned;
       } catch (_) {
         return fallback;
@@ -502,6 +507,31 @@
     return container.innerHTML;
   }
 
+  function sanitizeThemeCssValue(val, kind, fallback) {
+    if (typeof val !== 'string') return fallback;
+    const trimmed = val.replace(/[\u0000-\u001F\u007F;{}<>]/g, '').trim();
+    if (!trimmed || /(?:url\s*\(|expression\s*\(|@import|javascript:|var\s*\()/i.test(trimmed)) {
+      return fallback;
+    }
+    if (kind === 'color') {
+      return /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)|[a-zA-Z]{3,20})$/.test(trimmed)
+        ? trimmed
+        : fallback;
+    }
+    if (kind === 'gradient') {
+      return /^(?:linear-gradient\([a-zA-Z0-9\s,%.#-]+\)|#[0-9a-fA-F]{3,8})$/.test(trimmed)
+        ? trimmed
+        : fallback;
+    }
+    if (kind === 'radius') {
+      return /^\d{1,3}(?:\.\d+)?(?:px|rem|em|%)$/.test(trimmed) ? trimmed : fallback;
+    }
+    if (kind === 'font') {
+      return /^[a-zA-Z0-9\s,'"-]{1,100}$/.test(trimmed) ? trimmed : fallback;
+    }
+    return fallback;
+  }
+
   function validateAndSanitizeBlueprint(bp) {
     if (!isPlainObject(bp)) return null;
     const clean = stripUnsafeKeys(bp);
@@ -509,6 +539,16 @@
     if (!isPlainObject(clean.pages) || !Array.isArray(clean.navigation) || !isPlainObject(clean.globalTheme)) {
       return null;
     }
+
+    clean.globalTheme = {
+      primaryColor: sanitizeThemeCssValue(clean.globalTheme.primaryColor, 'color', '#8B0D1A'),
+      charcoalColor: sanitizeThemeCssValue(clean.globalTheme.charcoalColor, 'color', '#0B0B0B'),
+      canvasBg: sanitizeThemeCssValue(clean.globalTheme.canvasBg, 'color', '#F5F2ED'),
+      headerGradient: sanitizeThemeCssValue(clean.globalTheme.headerGradient, 'gradient', 'linear-gradient(135deg, #2D0307 0%, #52060D 100%)'),
+      headerBorderColor: sanitizeThemeCssValue(clean.globalTheme.headerBorderColor, 'color', '#8B0D1A'),
+      fontFamily: sanitizeThemeCssValue(clean.globalTheme.fontFamily, 'font', "'Inter', sans-serif"),
+      borderRadius: sanitizeThemeCssValue(clean.globalTheme.borderRadius, 'radius', '8px')
+    };
 
     // Sanitize navigation entries
     clean.navigation = clean.navigation
@@ -1519,11 +1559,17 @@
       }
     },
 
-    isEventDeadlinePassed(evt) {
+    getEventDeadlineEpochMs(evt) {
       const raw = evt && evt.deadline ? String(evt.deadline).trim() : '';
-      if (!raw) return false;
+      if (!raw) return 0;
       const dt = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? new Date(`${raw}T23:59:59`) : new Date(raw);
-      return !Number.isNaN(dt.getTime()) && Date.now() > dt.getTime();
+      const ms = dt.getTime();
+      return !Number.isNaN(ms) && ms > 0 ? ms : 0;
+    },
+
+    isEventDeadlinePassed(evt) {
+      const ms = this.getEventDeadlineEpochMs(evt);
+      return ms > 0 && Date.now() > ms;
     },
 
     calculateEventFees(evt) {
@@ -1615,7 +1661,9 @@
 
       if (fullName.length < 2) return { ok: false, error: 'Please enter your full name.' };
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { ok: false, error: 'Please enter a valid email address.' };
-      if (phoneCompact.length < 7) return { ok: false, error: 'Please enter a valid phone / WhatsApp number.' };
+      if (!/^[0-9+\-()\s]{7,25}$/.test(phone) || phoneCompact.length < 7) {
+        return { ok: false, error: 'Please enter a valid phone / WhatsApp number (digits, spaces, +, -).' };
+      }
 
       const pricing = this.calculateEventFees(evt);
       let finalFee = pricing.baseFee;
@@ -1626,8 +1674,8 @@
         if (!verifyRes.valid) {
           return { ok: false, error: verifyRes.error || 'Member ID could not be verified.' };
         }
-        if (evt.oneDiscountPerMember !== false && verifyRes.alreadyClaimed) {
-          return { ok: false, error: `Member ID ${memberId} has already been used for a discounted registration on this event.` };
+        if (verifyRes.alreadyClaimed) {
+          return { ok: false, error: `Member ID ${memberId} has already been used for a registration on this event (limit 1 per Member ID).` };
         }
         finalFee = pricing.memberFee;
       }
@@ -1652,19 +1700,17 @@
 
       if (this.rtdb) {
         try {
-          const updates = {
-            [`event_registrations/${evt.id}/${regId}`]: record
-          };
-          if (isMember === 'Yes' && memberId && evt.oneDiscountPerMember !== false) {
-            updates[`event_member_claims/${evt.id}/${memberId}`] = { claimedAt: nowIso };
+          if (isMember === 'Yes' && memberId) {
+            // Claim 1:1 regId first so database rules enforce strictly 1 registration per Member ID per event
+            await this.rtdb.ref(`event_member_claims/${evt.id}/${memberId}`).set({ claimedAt: nowIso, regId });
           }
-          await this.rtdb.ref().update(updates);
+          await this.rtdb.ref(`event_registrations/${evt.id}/${regId}`).set(record);
         } catch (err) {
           console.warn('[SiteStore] Registration write failed:', err && err.message ? err.message : err);
           return {
             ok: false,
             error: (err && /permission/i.test(err.message || ''))
-              ? 'Registration blocked by server rules (this Member ID may have already registered for this event, or Firebase rules need to be published).'
+              ? 'Registration blocked by server rules (this Member ID has already registered for this event, or registration is closed).'
               : 'Unable to save registration right now. Please try again.'
           };
         }
@@ -1766,21 +1812,14 @@
             this.firebaseApp = window.firebase.app();
           }
 
-          // Initialize Firestore
-          try {
-            this.firestoreDb = window.firebase.firestore();
-          } catch (fsErr) {
-            console.warn('[SiteStore] Firestore init warning:', fsErr);
-          }
-
-          // Also initialize Realtime Database as high-performance backup
+          // Use Realtime Database SDK as the authoritative live sync backend
           try {
             this.rtdb = window.firebase.database();
           } catch (rtErr) {
             console.warn('[SiteStore] Realtime Database init warning:', rtErr);
           }
 
-          this.isFirebaseReady = Boolean(this.firestoreDb || this.rtdb);
+          this.isFirebaseReady = Boolean(this.rtdb);
           console.log('[SiteStore] Firebase connected for live real-time sync.');
 
           // Set up real-time listener: instantly updates whenever admin publishes
@@ -1819,27 +1858,7 @@
     },
 
     listenToRealtimeCloudUpdates() {
-      // 1. Try Firestore real-time onSnapshot listener
-      if (this.firestoreDb) {
-        try {
-          this.firestoreDb.collection('ishmt_site').doc('master_blueprint')
-            .onSnapshot((doc) => {
-              if (doc.exists) {
-                const cloudData = doc.data();
-                if (cloudData && cloudData.blueprint) {
-                  const bpPayload = cloudData.updatedAt && !cloudData.blueprint.updatedAt
-                    ? { ...cloudData.blueprint, updatedAt: cloudData.updatedAt }
-                    : cloudData.blueprint;
-                  this.applyIncomingCloudBlueprint(bpPayload, 'Firestore');
-                }
-              }
-            }, (err) => {
-              console.warn('[SiteStore] Firestore listener warning:', err.message);
-            });
-        } catch (_) {}
-      }
-
-      // 2. Also attach Realtime Database listener (with try/catch and error callback)
+      // Realtime Database listener (authoritative live sync with error callback)
       if (this.rtdb) {
         try {
           this.rtdb.ref('ishmt_master_blueprint').on('value', (snapshot) => {
@@ -1895,7 +1914,7 @@
       // Prevent stale RTDB/Firestore race overwrites by comparing updatedAt timestamps
       const currentTs = this.blueprint && this.blueprint.updatedAt ? Date.parse(this.blueprint.updatedAt) : 0;
       const incomingTs = validated.updatedAt ? Date.parse(validated.updatedAt) : 0;
-      if (!isNaN(currentTs) && !isNaN(incomingTs) && currentTs > 0 && incomingTs > 0 && incomingTs < currentTs) {
+      if (!isNaN(currentTs) && !isNaN(incomingTs) && currentTs > 0 && incomingTs > 0 && incomingTs <= currentTs) {
         console.log(`[SiteStore] Ignored stale cloud update from ${source}.`);
         return;
       }
@@ -1938,26 +1957,7 @@
         } catch (_) {}
       }
 
-      // 3. Fallback: check Firestore
-      if (this.firestoreDb) {
-        try {
-          const doc = await this.firestoreDb.collection('ishmt_site').doc('master_blueprint').get();
-          if (doc.exists) {
-            const cloudData = doc.data();
-            if (cloudData && cloudData.blueprint) {
-              const bpPayload = cloudData.updatedAt && !cloudData.blueprint.updatedAt
-                ? { ...cloudData.blueprint, updatedAt: cloudData.updatedAt }
-                : cloudData.blueprint;
-              this.applyIncomingCloudBlueprint(bpPayload, 'Firestore Fetch');
-              return;
-            }
-          }
-        } catch (fsErr) {
-          console.warn('[SiteStore] Firestore get notice:', fsErr.message);
-        }
-      }
-
-      // 4. Secondary fallback: check /api/site-data
+      // 3. Secondary fallback: check /api/site-data
       try {
         const res = await fetch('/api/site-data');
         if (!res.ok) return;
@@ -2002,7 +2002,8 @@
               registrationMode: ev.registrationMode === 'external' ? 'external' : 'builtin',
               baseFee: pricing.baseFee,
               memberFee: pricing.memberFee,
-              oneDiscountPerMember: ev.oneDiscountPerMember !== false
+              oneDiscountPerMember: true,
+              deadlineMs: this.getEventDeadlineEpochMs(ev)
             };
           });
           await this.rtdb.ref('event_pricing').set(eventPricingMap);
@@ -2013,22 +2014,7 @@
         }
       }
 
-      // 2. Save directly to Firestore if active
-      if (this.firestoreDb && AuthService.isAuthenticated()) {
-        try {
-          await this.firestoreDb.collection('ishmt_site').doc('master_blueprint').set({
-            blueprint: sanitized,
-            updatedAt: timestamp,
-            author: AuthService.getUserEmail() || 'ISHMT Admin'
-          });
-          savedToFirestore = true;
-          console.log('[SiteStore] Saved blueprint to Firebase Firestore with verified admin auth.');
-        } catch (fsErr) {
-          console.warn('[SiteStore] Firestore write error:', fsErr.message);
-        }
-      }
-
-      // 3. Also push to /api/site-data with Authorization Bearer header (skip if no idToken)
+      // 2. Also push to /api/site-data with Authorization Bearer header (skip if no idToken)
       if (idToken) {
         try {
           const res = await fetch('/api/site-data', {
@@ -2192,7 +2178,7 @@
               } catch (_) {
                 this.currentIdToken = null;
               }
-              this.isVerifiedAdmin = await this.resolveAdminClaim(user);
+              this.isVerifiedAdmin = Boolean(user.emailVerified) && await this.resolveAdminClaim(user);
               if (this.isVerifiedAdmin && typeof SiteStore !== 'undefined') {
                 if (SiteStore.syncCommentAuditFromCloud) SiteStore.syncCommentAuditFromCloud();
                 if (SiteStore.syncMemberRegistryFromCloud) SiteStore.syncMemberRegistryFromCloud(true);
@@ -2227,7 +2213,7 @@
     },
 
     async resolveAdminClaim(user) {
-      if (!user) return false;
+      if (!user || !user.emailVerified) return false;
       try {
         const tokenRes = await user.getIdTokenResult();
         if (tokenRes && tokenRes.claims && tokenRes.claims.admin === true) {
@@ -2334,8 +2320,27 @@
       const cred = await this.authInstance.signInWithPopup(provider);
       this.currentUser = cred.user;
       this.currentIdToken = await cred.user.getIdToken();
-      this.isVerifiedAdmin = await this.resolveAdminClaim(cred.user);
+      this.isVerifiedAdmin = Boolean(cred.user.emailVerified) && await this.resolveAdminClaim(cred.user);
       return cred.user;
+    },
+
+    _clearSensitiveSessionCacheAndDom() {
+      if (typeof SiteStore !== 'undefined') {
+        SiteStore.commentAudit = {};
+        SiteStore.memberRegistry = {};
+        SiteStore.eventRegistrations = {};
+        SiteStore.blockedCommenters = {};
+      }
+      if (typeof PublicRenderer !== 'undefined') {
+        PublicRenderer._activeAdminRegRows = [];
+        PublicRenderer._activeAdminRegEvent = null;
+      }
+      ['admin-live-render', 'inspector-container', 'admin-reg-tbody', 'admin-member-registry-tbody'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = '';
+      });
+      const jsonTa = document.getElementById('json-blueprint-textarea');
+      if (jsonTa) jsonTa.value = '';
     },
 
     async logoutCommentUser() {
@@ -2347,6 +2352,7 @@
       this.currentUser = null;
       this.currentIdToken = null;
       this.isVerifiedAdmin = false;
+      this._clearSensitiveSessionCacheAndDom();
     },
 
     async logout() {
@@ -2358,13 +2364,11 @@
       this.currentUser = null;
       this.currentIdToken = null;
       this.isVerifiedAdmin = false;
-      if (typeof SiteStore !== 'undefined') {
-        SiteStore.commentAudit = {};
-        if (SiteStore.syncFromCloud) {
-          try {
-            await SiteStore.syncFromCloud();
-          } catch (_) {}
-        }
+      this._clearSensitiveSessionCacheAndDom();
+      if (typeof SiteStore !== 'undefined' && SiteStore.syncFromCloud) {
+        try {
+          await SiteStore.syncFromCloud();
+        } catch (_) {}
       }
     }
   };
@@ -6418,7 +6422,7 @@
 
           const eligibleDiscount = isMemberYes
             && state.valid
-            && !(evt.oneDiscountPerMember !== false && state.alreadyClaimed);
+            && !state.alreadyClaimed;
 
           const finalFee = eligibleDiscount ? pricing.memberFee : pricing.baseFee;
           const discountApplied = eligibleDiscount && pricing.savings > 0;
@@ -6497,10 +6501,10 @@
           }
           try {
             const res = await SiteStore.verifyMemberId(rawId, evt.id);
-            if (res.valid && evt.oneDiscountPerMember !== false && res.alreadyClaimed) {
+            if (res.valid && res.alreadyClaimed) {
               this._regMemberState = { valid: true, memberId: res.memberId, maskedName: res.maskedName, alreadyClaimed: true };
               if (feedbackEl) {
-                feedbackEl.textContent = `Member ID ${res.memberId} (${res.maskedName}) was already used to claim a discount for this event.`;
+                feedbackEl.textContent = `Member ID ${res.memberId} (${res.maskedName}) was already used for a registration on this event (limit 1 per Member ID).`;
                 feedbackEl.className = 'reg-verify-feedback is-error';
               }
             } else if (res.valid) {

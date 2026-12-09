@@ -81,8 +81,8 @@ function applyCors(req, res) {
 
   if (origin && allowed) {
     res.setHeader('Access-Control-Allow-Origin', origin);
-    res.setHeader('Vary', 'Origin');
   }
+  res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
@@ -104,34 +104,43 @@ function parseMaxAgeSeconds(cacheControlHeader) {
 /**
  * Fetch and cache Google's Firebase securetoken X.509 certificates.
  */
+let certFetchPromise = null;
 async function getFirebaseCerts(forceRefresh = false) {
   const nowMs = Date.now();
   if (!forceRefresh && certCache.certs && nowMs < certCache.expiresAt) {
     return certCache.certs;
   }
+  if (certFetchPromise) return certFetchPromise;
 
-  const response = await fetch(FIREBASE_CERTS_URL, {
-    method: 'GET',
-    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined
-  });
+  certFetchPromise = (async () => {
+    const response = await fetch(FIREBASE_CERTS_URL, {
+      method: 'GET',
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined
+    });
 
-  if (!response.ok) {
-    throw new Error(`Failed to fetch Firebase X.509 certificates: HTTP ${response.status}`);
+    if (!response.ok) {
+      throw new Error(`Failed to fetch Firebase X.509 certificates: HTTP ${response.status}`);
+    }
+
+    const certs = await response.json();
+    if (!certs || typeof certs !== 'object' || Array.isArray(certs)) {
+      throw new Error('Invalid Firebase X.509 certificate payload');
+    }
+
+    const maxAgeSec = parseMaxAgeSeconds(response.headers.get('cache-control'));
+    certCache = {
+      certs,
+      fetchedAt: Date.now(),
+      expiresAt: Date.now() + maxAgeSec * 1000
+    };
+    return certs;
+  })();
+
+  try {
+    return await certFetchPromise;
+  } finally {
+    certFetchPromise = null;
   }
-
-  const certs = await response.json();
-  if (!certs || typeof certs !== 'object' || Array.isArray(certs)) {
-    throw new Error('Invalid Firebase X.509 certificate payload');
-  }
-
-  const maxAgeSec = parseMaxAgeSeconds(response.headers.get('cache-control'));
-  certCache = {
-    certs,
-    fetchedAt: nowMs,
-    expiresAt: nowMs + maxAgeSec * 1000
-  };
-
-  return certs;
 }
 
 /**
@@ -285,14 +294,16 @@ async function checkRateLimit(key, limit, windowSec, kvUrl, kvToken) {
         },
         body: JSON.stringify([
           ['INCR', key],
+          ['EXPIRE', key, windowSec, 'NX'],
           ['TTL', key]
-        ])
+        ]),
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(2500) : undefined
       });
 
       if (pipeRes.ok) {
         const results = await pipeRes.json();
         const count = Number(results?.[0]?.result);
-        const ttl = Number(results?.[1]?.result);
+        const ttl = Number(results?.[2]?.result);
 
         if (Number.isFinite(count)) {
           if (!Number.isFinite(ttl) || ttl < 0) {
@@ -471,7 +482,19 @@ async function handler(req, res) {
   if (req.method === 'POST') {
     res.setHeader('Cache-Control', 'no-store');
 
-    // 1. Strict Bearer Token Authentication
+    // 1. Pre-auth Per-IP Rate Limiting (protects JWT/cert verification against unauthenticated floods)
+    const clientIp = getClientIp(req);
+    const rateResult = await checkRateLimit(`rl:sitedata:${clientIp}`, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_SEC, kvUrl, kvToken);
+    if (!rateResult.allowed) {
+      res.setHeader('Retry-After', String(rateResult.retryAfter));
+      return res.status(429).json({
+        success: false,
+        connected: isConfigured,
+        error: 'Too many requests. Please wait before publishing again.'
+      });
+    }
+
+    // 2. Strict Bearer Token Authentication
     const rawAuth = req.headers['authorization'];
     const match = typeof rawAuth === 'string' ? rawAuth.match(/^Bearer\s+(\S+)$/i) : null;
     if (!match) {
@@ -494,25 +517,12 @@ async function handler(req, res) {
       });
     }
 
-    // 2. Admin Authorization Check
+    // 3. Admin Authorization Check
     if (!isAuthorizedAdmin(tokenPayload)) {
       return res.status(403).json({
         success: false,
         connected: isConfigured,
         error: 'Forbidden: Admin authorization required.'
-      });
-    }
-
-    // 3. Per-IP / Admin Rate Limiting (60 req / 60s)
-    const clientIp = getClientIp(req);
-    const rateKey = `rl:sitedata:${clientIp}:${tokenPayload.sub}`;
-    const rateResult = await checkRateLimit(rateKey, RATE_LIMIT_MAX, RATE_LIMIT_WINDOW_SEC, kvUrl, kvToken);
-    if (!rateResult.allowed) {
-      res.setHeader('Retry-After', String(rateResult.retryAfter));
-      return res.status(429).json({
-        success: false,
-        connected: isConfigured,
-        error: 'Too many requests. Please wait before publishing again.'
       });
     }
 
