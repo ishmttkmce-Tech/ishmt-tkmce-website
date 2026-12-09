@@ -270,6 +270,31 @@ assert(jsContent.includes('resolveAdminClaim'), 'main.js distinguishes verified 
 assert(jsContent.includes('comment_audit'), 'main.js records verified commenter emails in admin-only comment_audit');
 assert(jsContent.includes('blocked_commenters'), 'main.js supports blocking repeat-offender commenters');
 
+// 16. Event Registration, Member ID Discount & Registry Checks
+const verifyMemberPath = path.join(ROOT_DIR, 'api', 'verify-member.js');
+assert(fs.existsSync(verifyMemberPath), 'api/verify-member.js exists for secure Member ID verification');
+try {
+  execSync('node -c "' + verifyMemberPath + '"', { stdio: 'ignore' });
+  assert(true, 'api/verify-member.js passes Node syntax check');
+} catch (err) {
+  assert(false, 'api/verify-member.js passes Node syntax check: ' + err.message);
+}
+assert(htmlContent.includes('id="event-registration-modal"'), 'index.html defines #event-registration-modal');
+assert(htmlContent.includes('id="admin-registrations-modal"'), 'index.html defines #admin-registrations-modal');
+assert(cssContent.includes('.event-pricing-banner'), 'style.css defines .event-pricing-banner');
+assert(cssContent.includes('.admin-member-registry-card'), 'style.css defines .admin-member-registry-card');
+assert(jsContent.includes('verifyMemberId'), 'main.js defines SiteStore.verifyMemberId');
+assert(jsContent.includes('submitEventRegistration'), 'main.js defines SiteStore.submitEventRegistration');
+assert(jsContent.includes('fetchEventRegistrations'), 'main.js defines SiteStore.fetchEventRegistrations');
+assert(jsContent.includes('openEventRegistrationModal'), 'main.js defines PublicRenderer.openEventRegistrationModal');
+assert(jsContent.includes('openAdminRegistrationsModal'), 'main.js defines PublicRenderer.openAdminRegistrationsModal');
+assert(
+  Boolean(dbRules.rules?.member_registry)
+  && Boolean(dbRules.rules?.event_member_claims)
+  && Boolean(dbRules.rules?.event_registrations),
+  'database.rules.json defines member_registry, event_member_claims, and event_registrations rules'
+);
+
 console.log('\n----------------------------------------');
 if (errors.length === 0) {
   console.log(`🎉 ALL ${passed} VERIFICATION CHECKS PASSED WITH 0 ERRORS!`);

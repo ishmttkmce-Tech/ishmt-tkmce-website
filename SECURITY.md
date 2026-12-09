@@ -76,6 +76,10 @@ Paste or deploy the rules from `database.rules.json` into **Firebase Console > R
   - Public visitors must sign in with a verified Google account to post a comment (`uid` + `email` bound to `auth.uid` / `auth.token.email`).
   - Commenter email addresses are stored in `comment_audit` (readable **only** by verified Admins, never public).
   - External URLs, profanity/vulgarity, and repeat-offender blocked UIDs (`blocked_commenters`) are rejected. Admins can approve pending comments, delete comments, block/unblock users, and toggle comments or pre-moderation in the Gallery Admin panel.
+- **Event Registration & Member ID Registry (`member_registry`, `event_member_claims`, `event_registrations`)**:
+  - `member_registry` root `.read` and `.write` are **Admin-only** so the full club member directory cannot be scraped publicly; individual lookup `/member_registry/$memberId` (`.read: true`) + `/api/verify-member` returns only verification status and a privacy-masked name (`D**** J M***`).
+  - `event_member_claims/$eventId/$memberId` enforces create-once (`.write: "!data.exists() || isAdmin"`) so each Member ID can claim the event discount at most once.
+  - `event_registrations` allows public create-only (`.write: "!data.exists() || isAdmin"`) with strict schema validation (`Timestamp`, `Full_Name`, `Email`, `Phone`, `Is_Member`, `Member_ID`, `Fee`, `Transaction_ID`), while `.read` is strictly **Admin-only** so registrant PII (emails, phone numbers, transaction IDs) stays private.
 
 ---
 

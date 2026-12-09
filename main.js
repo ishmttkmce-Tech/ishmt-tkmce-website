@@ -614,7 +614,14 @@
           registrationLink: safeReg,
           posterUrl: safePoster,
           attachments,
-          linkedGalleryPostId: evt.linkedGalleryPostId !== undefined ? evt.linkedGalleryPostId : ''
+          linkedGalleryPostId: evt.linkedGalleryPostId !== undefined ? evt.linkedGalleryPostId : '',
+          registrationMode: evt.registrationMode === 'external' ? 'external' : 'builtin',
+          baseFee: Math.max(0, Number(evt.baseFee) || 0),
+          discountType: evt.discountType === 'fixed' ? 'fixed' : 'percent',
+          discountValue: Math.max(0, Number(evt.discountValue) || 0),
+          oneDiscountPerMember: evt.oneDiscountPerMember !== false,
+          upiId: typeof evt.upiId === 'string' ? evt.upiId.slice(0, 120) : '',
+          paymentInstructions: typeof evt.paymentInstructions === 'string' ? evt.paymentInstructions.slice(0, 300) : ''
         };
       });
     }
@@ -906,6 +913,8 @@
     gallerySettings: { commentsEnabled: true, requireApproval: false },
     blockedCommenters: {},
     commentAudit: {},
+    memberRegistry: {},
+    eventRegistrations: {},
     _localEngagementFallback: {},
 
     init() {
@@ -1389,6 +1398,301 @@
       }
     },
 
+    // =========================================================================
+    // MEMBER ID REGISTRY & EVENT DISCOUNT REGISTRATION HELPERS
+    // =========================================================================
+    computeMemberId(joinYear, programme, department, serialNum) {
+      const yr = String(joinYear || 2026).slice(-2).padStart(2, '0');
+      const progNorm = String(programme || '').trim();
+      const progCode = progNorm === 'B.Tech' ? 'B' : (progNorm === 'M.Tech' ? 'M' : (progNorm === 'Ph.D.' ? 'P' : 'X'));
+      const deptUpper = String(department || '').trim().toUpperCase();
+      let deptCode = 'OT';
+      if (deptUpper.includes('MECHANICAL')) deptCode = 'ME';
+      else if (deptUpper.includes('CHEMICAL')) deptCode = 'CH';
+      else if (deptUpper.includes('CIVIL')) deptCode = 'CE';
+      else if (deptUpper.includes('COMPUTER')) deptCode = 'CS';
+      else if (deptUpper.includes('ELECTRONICS')) deptCode = 'EC';
+      else if (deptUpper.includes('ELECTRICAL')) deptCode = 'EE';
+      const numStr = String(Math.max(1, Number(serialNum) || 1)).padStart(3, '0');
+      return `${yr}${progCode}${deptCode}${numStr}`;
+    },
+
+    buildInitialSeedRegistryMap() {
+      const map = {};
+      const list = (DEFAULT_EXECOM_DATA && Array.isArray(DEFAULT_EXECOM_DATA.roster)) ? DEFAULT_EXECOM_DATA.roster : [];
+      list.forEach((m, idx) => {
+        const joinYear = 2026;
+        const memberId = this.computeMemberId(joinYear, m.programme, m.department, idx + 1);
+        map[memberId] = {
+          memberId,
+          name: String(m.name || '').trim(),
+          programme: String(m.programme || 'B.Tech').trim(),
+          department: String(m.department || 'MECHANICAL ENGINEERING').trim().toUpperCase(),
+          semester: String(m.semester || 'S3').trim(),
+          joinYear,
+          email: '',
+          status: 'Active'
+        };
+      });
+      return map;
+    },
+
+    async syncMemberRegistryFromCloud(autoSeedIfEmpty = true) {
+      if (!AuthService.isAuthenticated()) return {};
+      let map = {};
+      if (this.rtdb) {
+        try {
+          const snap = await this.rtdb.ref('member_registry').once('value');
+          const val = snap.val();
+          if (val && isPlainObject(val)) {
+            map = stripUnsafeKeys(val);
+          }
+        } catch (err) {
+          console.warn('[SiteStore] member_registry load notice:', err && err.message ? err.message : err);
+        }
+      }
+      if (Object.keys(map).length === 0 && autoSeedIfEmpty) {
+        map = this.buildInitialSeedRegistryMap();
+        if (this.rtdb && Object.keys(map).length > 0) {
+          try {
+            await this.rtdb.ref('member_registry').set(map);
+          } catch (_) {}
+        }
+      }
+      this.memberRegistry = map;
+      return map;
+    },
+
+    generateNextMemberId(joinYear, programme, department) {
+      const yrNum = Number(joinYear) || 2026;
+      const existing = Object.values(this.memberRegistry || {});
+      const sameYearCount = existing.filter(m => Number(m.joinYear) === yrNum).length;
+      let candidateNum = sameYearCount + 1;
+      let candidate = this.computeMemberId(yrNum, programme, department, candidateNum);
+      while (this.memberRegistry && Object.hasOwn(this.memberRegistry, candidate)) {
+        candidateNum += 1;
+        candidate = this.computeMemberId(yrNum, programme, department, candidateNum);
+      }
+      return candidate;
+    },
+
+    async saveMemberRecord(record) {
+      if (!AuthService.isAuthenticated() || !record || !record.memberId) return false;
+      const cleanId = String(record.memberId).trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (!cleanId) return false;
+      const cleanRecord = {
+        memberId: cleanId,
+        name: String(record.name || '').trim().slice(0, 100),
+        programme: String(record.programme || 'B.Tech').trim(),
+        department: String(record.department || 'MECHANICAL ENGINEERING').trim().toUpperCase(),
+        semester: String(record.semester || 'S3').trim(),
+        joinYear: Number(record.joinYear) || 2026,
+        email: String(record.email || '').trim().slice(0, 254),
+        status: record.status === 'Inactive' ? 'Inactive' : 'Active'
+      };
+      this.memberRegistry[cleanId] = cleanRecord;
+      try {
+        if (this.rtdb) {
+          await this.rtdb.ref(`member_registry/${cleanId}`).set(cleanRecord);
+        }
+        App.showToast(`Saved member ${cleanId} (${cleanRecord.name})`);
+        return true;
+      } catch (err) {
+        App.showToast('Failed to sync member to Firebase: ' + (err.message || 'Permission denied'));
+        return false;
+      }
+    },
+
+    async deleteMemberRecord(memberId) {
+      if (!AuthService.isAuthenticated() || !memberId) return false;
+      const cleanId = String(memberId).trim().toUpperCase();
+      delete this.memberRegistry[cleanId];
+      try {
+        if (this.rtdb) {
+          await this.rtdb.ref(`member_registry/${cleanId}`).remove();
+        }
+        App.showToast(`Removed member ${cleanId}`);
+        return true;
+      } catch (err) {
+        App.showToast('Failed to remove member: ' + (err.message || 'Permission denied'));
+        return false;
+      }
+    },
+
+    calculateEventFees(evt) {
+      const baseFee = Math.max(0, Math.round(Number(evt && evt.baseFee) || 0));
+      const discountType = (evt && evt.discountType === 'fixed') ? 'fixed' : 'percent';
+      const rawDiscount = Math.max(0, Number(evt && evt.discountValue) || 0);
+      let memberFee = baseFee;
+      let savings = 0;
+      let discountLabel = '';
+
+      if (baseFee > 0 && rawDiscount > 0) {
+        if (discountType === 'fixed') {
+          savings = Math.min(baseFee, Math.round(rawDiscount));
+          memberFee = Math.max(0, baseFee - savings);
+          discountLabel = `₹${savings} Member Discount`;
+        } else {
+          const pct = Math.min(100, rawDiscount);
+          memberFee = Math.max(0, Math.round(baseFee * (1 - pct / 100)));
+          savings = baseFee - memberFee;
+          discountLabel = `${pct}% Member Discount`;
+        }
+      }
+      return { baseFee, memberFee, savings, discountType, discountValue: rawDiscount, discountLabel };
+    },
+
+    async verifyMemberId(memberId, eventId = '') {
+      const cleanId = String(memberId || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+      if (!cleanId || cleanId.length < 5) {
+        return { valid: false, error: 'Please enter a valid Member ID (e.g. 26BME001).' };
+      }
+
+      // 1. Primary path: Serverless API verification (keeps full Member ID directory hidden from public JS)
+      try {
+        const res = await fetch('/api/verify-member', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ memberId: cleanId, eventId })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data && typeof data.valid === 'boolean') return data;
+        }
+      } catch (_) {}
+
+      // 2. Fallback for local static dev without /api: individual RTDB key lookup
+      try {
+        const [memRes, claimRes] = await Promise.all([
+          fetch(`${FIREBASE_CONFIG.databaseURL}/member_registry/${encodeURIComponent(cleanId)}.json`),
+          eventId ? fetch(`${FIREBASE_CONFIG.databaseURL}/event_member_claims/${encodeURIComponent(eventId)}/${encodeURIComponent(cleanId)}.json`) : Promise.resolve(null)
+        ]);
+        if (memRes.ok) {
+          const m = await memRes.json();
+          if (!m) {
+            return { valid: false, error: `Member ID "${cleanId}" was not found.` };
+          }
+          if (String(m.status || 'Active').toLowerCase() !== 'active') {
+            return { valid: false, error: `Member ID "${cleanId}" is currently Inactive.` };
+          }
+          const claimVal = (claimRes && claimRes.ok) ? await claimRes.json() : null;
+          return {
+            valid: true,
+            memberId: cleanId,
+            maskedName: String(m.name || 'Verified Member'),
+            programme: m.programme || '',
+            department: m.department || '',
+            semester: m.semester || '',
+            alreadyClaimed: Boolean(claimVal)
+          };
+        }
+      } catch (_) {}
+
+      return { valid: false, error: 'Unable to verify Member ID right now. Please try again.' };
+    },
+
+    async submitEventRegistration(evt, payload) {
+      if (!evt || !evt.id) return { ok: false, error: 'Invalid event selected.' };
+      const fullName = String(payload.Full_Name || '').trim().slice(0, 100);
+      const email = String(payload.Email || '').trim().slice(0, 254);
+      const phone = String(payload.Phone || '').trim().slice(0, 25);
+      const isMember = payload.Is_Member === 'Yes' ? 'Yes' : 'No';
+      const memberId = isMember === 'Yes'
+        ? String(payload.Member_ID || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
+        : '';
+      const txIdInput = String(payload.Transaction_ID || '').trim().slice(0, 100);
+
+      if (fullName.length < 2) return { ok: false, error: 'Please enter your full name.' };
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { ok: false, error: 'Please enter a valid email address.' };
+      if (phone.length < 7) return { ok: false, error: 'Please enter a valid phone / WhatsApp number.' };
+
+      const pricing = this.calculateEventFees(evt);
+      let finalFee = pricing.baseFee;
+
+      if (isMember === 'Yes') {
+        if (!memberId) return { ok: false, error: 'Please enter and verify your ISHMT Member ID.' };
+        const verifyRes = await this.verifyMemberId(memberId, evt.id);
+        if (!verifyRes.valid) {
+          return { ok: false, error: verifyRes.error || 'Member ID could not be verified.' };
+        }
+        if (evt.oneDiscountPerMember !== false && verifyRes.alreadyClaimed) {
+          return { ok: false, error: `Member ID ${memberId} has already been used for a discounted registration on this event.` };
+        }
+        finalFee = pricing.memberFee;
+      }
+
+      if (finalFee > 0 && txIdInput.length < 4) {
+        return { ok: false, error: `Please enter your UPI / payment Transaction ID for ₹${finalFee}.` };
+      }
+
+      const nowIso = new Date().toISOString();
+      const regId = 'reg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      const record = {
+        id: regId,
+        Timestamp: nowIso,
+        Full_Name: fullName,
+        Email: email,
+        Phone: phone,
+        Is_Member: isMember,
+        Member_ID: memberId,
+        Fee: finalFee,
+        Transaction_ID: finalFee > 0 ? txIdInput : 'FREE'
+      };
+
+      if (this.rtdb) {
+        try {
+          if (isMember === 'Yes' && memberId && evt.oneDiscountPerMember !== false) {
+            await this.rtdb.ref(`event_member_claims/${evt.id}/${memberId}`).set({ claimedAt: nowIso });
+          }
+          await this.rtdb.ref(`event_registrations/${evt.id}/${regId}`).set(record);
+        } catch (err) {
+          console.warn('[SiteStore] Registration write failed:', err && err.message ? err.message : err);
+          return {
+            ok: false,
+            error: (err && /permission/i.test(err.message || ''))
+              ? 'Registration blocked by server rules (this Member ID may have already registered for this event, or Firebase rules need to be published).'
+              : 'Unable to save registration right now. Please try again.'
+          };
+        }
+      }
+
+      return { ok: true, registration: record };
+    },
+
+    async fetchEventRegistrations(eventId) {
+      if (!AuthService.isAuthenticated() || !eventId || !this.rtdb) return [];
+      try {
+        const snap = await this.rtdb.ref(`event_registrations/${eventId}`).once('value');
+        const val = snap.val();
+        if (!val || !isPlainObject(val)) return [];
+        const rows = Object.values(stripUnsafeKeys(val))
+          .filter(r => isPlainObject(r))
+          .sort((a, b) => String(b.Timestamp || '').localeCompare(String(a.Timestamp || '')));
+        this.eventRegistrations[eventId] = rows;
+        return rows;
+      } catch (err) {
+        App.showToast('Unable to load registrations: ' + (err.message || 'Permission denied'));
+        return [];
+      }
+    },
+
+    async deleteEventRegistration(eventId, regId, memberId = '') {
+      if (!AuthService.isAuthenticated() || !eventId || !regId) return false;
+      try {
+        if (this.rtdb) {
+          await this.rtdb.ref(`event_registrations/${eventId}/${regId}`).remove();
+          if (memberId) {
+            await this.rtdb.ref(`event_member_claims/${eventId}/${memberId}`).remove();
+          }
+        }
+        App.showToast('Registration record deleted.');
+        return true;
+      } catch (err) {
+        App.showToast('Failed to delete registration: ' + (err.message || 'Permission denied'));
+        return false;
+      }
+    },
+
     refreshGalleryEngagementDom(targetPostId = null) {
       const bp = this.get();
       const posts = (bp.galleryData && bp.galleryData.posts) || [];
@@ -1859,8 +2163,9 @@
                 this.currentIdToken = null;
               }
               this.isVerifiedAdmin = await this.resolveAdminClaim(user);
-              if (this.isVerifiedAdmin && typeof SiteStore !== 'undefined' && SiteStore.syncCommentAuditFromCloud) {
-                SiteStore.syncCommentAuditFromCloud();
+              if (this.isVerifiedAdmin && typeof SiteStore !== 'undefined') {
+                if (SiteStore.syncCommentAuditFromCloud) SiteStore.syncCommentAuditFromCloud();
+                if (SiteStore.syncMemberRegistryFromCloud) SiteStore.syncMemberRegistryFromCloud(true);
               } else if (typeof SiteStore !== 'undefined' && SiteStore.rtdb) {
                 try {
                   const blk = await SiteStore.rtdb.ref(`blocked_commenters/${user.uid}`).once('value');
@@ -4727,17 +5032,61 @@
                     <input type="url" id="admin-event-cert-url" class="events-form-input" placeholder="https://drive.google.com/... or https://certifyme..." />
                   </div>
 
+                  <div class="events-form-field">
+                    <label class="events-form-label" for="admin-event-reg-mode">Registration System *</label>
+                    <select id="admin-event-reg-mode" class="events-form-select">
+                      <option value="builtin">Built-in Portal (Member ID Discount &amp; Roster)</option>
+                      <option value="external">External Link Only (Google Form / Meetup)</option>
+                    </select>
+                  </div>
+
+                  <div class="events-form-field">
+                    <label class="events-form-label" for="admin-event-reg-link">External Registration Link (Optional URL)</label>
+                    <input type="url" id="admin-event-reg-link" class="events-form-input" placeholder="https://forms.gle/... (used if External mode is selected)" />
+                  </div>
+
+                  <div class="events-form-field">
+                    <label class="events-form-label" for="admin-event-base-fee">Standard Fee (₹) — 0 for Free *</label>
+                    <input type="number" id="admin-event-base-fee" class="events-form-input" min="0" step="1" value="0" placeholder="e.g. 200" />
+                  </div>
+
+                  <div class="events-form-field">
+                    <label class="events-form-label" for="admin-event-discount-type">Member Discount Type</label>
+                    <select id="admin-event-discount-type" class="events-form-select">
+                      <option value="percent">Percentage Off (%)</option>
+                      <option value="fixed">Flat Amount Off (₹)</option>
+                    </select>
+                  </div>
+
+                  <div class="events-form-field">
+                    <label class="events-form-label" for="admin-event-discount-val">Desired Member Discount (% or ₹)</label>
+                    <input type="number" id="admin-event-discount-val" class="events-form-input" min="0" step="1" value="50" placeholder="e.g. 50 for 50% off" />
+                    <span id="admin-event-fee-preview" style="display: block; font-size: 0.76rem; font-weight: 700; color: #047857; margin-top: 0.3rem;">Member Fee: Free</span>
+                  </div>
+
+                  <div class="events-form-field">
+                    <label class="events-form-label" for="admin-event-upi-id">UPI ID / Payment Details (For Paid Events)</label>
+                    <input type="text" id="admin-event-upi-id" class="events-form-input" placeholder="e.g. ishmt.tkmce@okaxis" maxlength="120" />
+                  </div>
+
+                  <div class="events-form-field col-span-2">
+                    <label class="events-form-label" for="admin-event-payment-notes">Payment Instructions (Shown to Registrants if Fee &gt; 0)</label>
+                    <input type="text" id="admin-event-payment-notes" class="events-form-input" placeholder="e.g. Pay via GPay/PhonePe to UPI ID above and enter the 12-digit UTR below." maxlength="300" />
+                  </div>
+
+                  <div class="events-form-field col-span-2">
+                    <label style="display: inline-flex; align-items: center; gap: 0.5rem; font-size: 0.85rem; font-weight: 600; color: #1F2937; cursor: pointer;">
+                      <input type="checkbox" id="admin-event-one-per-member" checked />
+                      <span>Limit Discount to 1 Registration per Member ID per Event (Prevents Sharing IDs)</span>
+                    </label>
+                  </div>
+
                   <div class="events-form-field col-span-2">
                     <label class="events-form-label" for="admin-event-linked-gallery">Linked Gallery Video / Post (Cross-Link)</label>
                     <select id="admin-event-linked-gallery" class="events-form-select">
                       <option value="">-- None (No linked gallery video) --</option>
                       ${this.generateLinkedGalleryPostOptionsHtml()}
                     </select>
-                  </div>
-
-                  <div class="events-form-field col-span-2">
-                    <label class="events-form-label" for="admin-event-reg-link">Registration Link (URL)</label>
-                    <input type="url" id="admin-event-reg-link" class="events-form-input" placeholder="https://forms.gle/... or https://meet.google.com/..." />
                   </div>
 
                   <div class="events-form-field col-span-2">
@@ -4801,10 +5150,133 @@
                   </table>
                 </div>
               </div>
+
+              <!-- MEMBER ID DIRECTORY & DISCOUNT REGISTRY (ADMIN ONLY) -->
+              <div class="admin-member-registry-card" id="admin-member-registry-section">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 1rem;">
+                  <div>
+                    <h3 class="events-roster-title" style="margin: 0;">ISHMT Member ID Registry (<span id="admin-member-count">48</span>)</h3>
+                    <p style="margin: 0.25rem 0 0; font-size: 0.8rem; color: #6B7280;">Format: [JOIN_YR][P][DD][NNN] (e.g. 26BME001). Verified via secure server lookup for event discounts.</p>
+                  </div>
+                  <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                    <button type="button" id="admin-sync-seed-members-btn" class="events-action-btn edit">☁️ Sync / Seed 48 Members to Cloud</button>
+                    <button type="button" id="admin-export-members-csv-btn" class="events-action-btn complete-cert">📥 Export Members CSV</button>
+                  </div>
+                </div>
+
+                <!-- Add New Member Mini Form (Auto-ID Generator) -->
+                <div id="admin-add-member-box" style="background: #F9FAFB; border: 1px solid #E5E7EB; border-radius: 10px; padding: 1rem; margin-bottom: 1rem;">
+                  <div style="font-size: 0.82rem; font-weight: 700; color: #111827; margin-bottom: 0.65rem;">+ Add / Update Member (Auto-generates yearly Member ID)</div>
+                  <div class="events-form-grid">
+                    <div class="events-form-field">
+                      <label class="events-form-label" for="admin-member-name">Full Name *</label>
+                      <input type="text" id="admin-member-name" class="events-form-input" placeholder="Student Full Name" />
+                    </div>
+                    <div class="events-form-field">
+                      <label class="events-form-label" for="admin-member-prog">Programme</label>
+                      <select id="admin-member-prog" class="events-form-select">
+                        <option value="B.Tech">B.Tech</option>
+                        <option value="M.Tech">M.Tech</option>
+                        <option value="Ph.D.">Ph.D.</option>
+                      </select>
+                    </div>
+                    <div class="events-form-field">
+                      <label class="events-form-label" for="admin-member-dept">Department</label>
+                      <select id="admin-member-dept" class="events-form-select">
+                        <option value="MECHANICAL ENGINEERING">MECHANICAL ENGINEERING</option>
+                        <option value="CHEMICAL ENGINEERING">CHEMICAL ENGINEERING</option>
+                        <option value="CIVIL ENGINEERING">CIVIL ENGINEERING</option>
+                        <option value="COMPUTER SCIENCE">COMPUTER SCIENCE</option>
+                        <option value="ELECTRONICS">ELECTRONICS</option>
+                        <option value="ELECTRICAL">ELECTRICAL</option>
+                      </select>
+                    </div>
+                    <div class="events-form-field">
+                      <label class="events-form-label" for="admin-member-sem">Semester</label>
+                      <input type="text" id="admin-member-sem" class="events-form-input" value="S3" placeholder="S3 / S5 / S7 / Ph.D." />
+                    </div>
+                    <div class="events-form-field">
+                      <label class="events-form-label" for="admin-member-year">Club Join Year</label>
+                      <input type="number" id="admin-member-year" class="events-form-input" value="2026" min="2024" max="2035" />
+                    </div>
+                    <div class="events-form-field">
+                      <label class="events-form-label" for="admin-member-email">Email (Optional)</label>
+                      <input type="email" id="admin-member-email" class="events-form-input" placeholder="student@tkmce.ac.in" />
+                    </div>
+                  </div>
+                  <div style="margin-top: 0.75rem; display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;">
+                    <button type="button" id="admin-add-member-btn" class="events-btn-save" style="padding: 0.45rem 1.1rem; font-size: 0.85rem;">Add Member &amp; Generate ID</button>
+                    <span id="admin-member-id-preview" style="font-size: 0.78rem; color: #4B5563;"></span>
+                  </div>
+                </div>
+
+                <div style="margin-bottom: 0.75rem;">
+                  <input type="text" id="admin-member-search-input" class="events-form-input" placeholder="Search member by ID (e.g. 26BME001), Name, Dept, or Year..." style="max-width: 360px;" />
+                </div>
+
+                <div class="events-roster-table-wrap" style="max-height: 320px; overflow-y: auto;">
+                  <table class="events-roster-table">
+                    <thead>
+                      <tr>
+                        <th>Member_ID</th>
+                        <th>Name</th>
+                        <th>Prog / Dept / Sem</th>
+                        <th>Year</th>
+                        <th>Status</th>
+                        <th>Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody id="admin-member-registry-tbody">
+                      <tr><td colspan="6" style="text-align: center; padding: 1.5rem; color: #6B7280;">Loading Member ID registry...</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
           </div>
         </div>
       `;
+    },
+
+    generateMemberRegistryRowsHtml(membersMap, query = '') {
+      const list = Object.values(membersMap || {}).sort((a, b) => String(a.memberId || '').localeCompare(String(b.memberId || '')));
+      const q = String(query || '').trim().toLowerCase();
+      const filtered = q
+        ? list.filter(m =>
+            String(m.memberId || '').toLowerCase().includes(q) ||
+            String(m.name || '').toLowerCase().includes(q) ||
+            String(m.department || '').toLowerCase().includes(q) ||
+            String(m.joinYear || '').includes(q)
+          )
+        : list;
+
+      if (!filtered.length) {
+        return `<tr><td colspan="6" style="text-align: center; padding: 1.5rem; color: #6B7280;">No matching members found.</td></tr>`;
+      }
+
+      return filtered.map(m => {
+        const safeId = this.escapeHtml(m.memberId);
+        const isActive = String(m.status || 'Active').toLowerCase() === 'active';
+        return `
+          <tr data-member-id="${safeId}">
+            <td style="font-family: monospace; font-weight: 700; color: #8B0D1A;">${safeId}</td>
+            <td style="font-weight: 600; color: #111827;">${this.escapeHtml(m.name)}</td>
+            <td style="font-size: 0.78rem; color: #4B5563;">${this.escapeHtml(m.programme)} • ${this.escapeHtml(m.department)} • ${this.escapeHtml(m.semester)}</td>
+            <td>${this.escapeHtml(String(m.joinYear || 2026))}</td>
+            <td>
+              <span style="display: inline-block; padding: 0.15rem 0.55rem; border-radius: 9999px; font-size: 0.72rem; font-weight: 700; background: ${isActive ? '#ECFDF5' : '#FEF2F2'}; color: ${isActive ? '#047857' : '#B91C1C'};">
+                ${isActive ? 'Active' : 'Inactive'}
+              </span>
+            </td>
+            <td>
+              <div class="events-table-actions">
+                <button type="button" class="events-action-btn edit" data-action="toggle-member-status" data-member-id="${safeId}">${isActive ? 'Deactivate' : 'Activate'}</button>
+                <button type="button" class="events-action-btn delete" data-action="delete-member-id" data-member-id="${safeId}">Remove</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
     },
 
     generateEventRosterRowsHtml(events) {
@@ -4829,6 +5301,11 @@
             <td>
               <div style="font-weight: 700; color: #111827; margin-bottom: 0.2rem;">${this.escapeHtml(evt.title)}</div>
               <span class="event-category-badge ${categoryClass}" style="position: static; display: inline-block; padding: 0.15rem 0.55rem; font-size: 0.7rem;">${this.escapeHtml(evt.category || 'Workshop')}</span>
+              ${(() => {
+                const fees = SiteStore.calculateEventFees(evt);
+                if (fees.baseFee <= 0) return '<span style="margin-left: 0.35rem; font-size: 0.72rem; color: #047857; font-weight: 600;">Free</span>';
+                return `<span style="margin-left: 0.35rem; font-size: 0.72rem; color: #374151; font-weight: 600;">₹${fees.baseFee} (Member: ₹${fees.memberFee})</span>`;
+              })()}
             </td>
             <td style="white-space: nowrap;">${this.formatEventDate(evt.dateTime)}</td>
             <td>${this.escapeHtml(evt.venue || 'TBA')}</td>
@@ -4840,6 +5317,7 @@
             <td>
               <div class="events-table-actions">
                 <button type="button" class="events-action-btn edit" data-action="edit-event" data-event-id="${safeEventId}" title="Edit Event">Edit</button>
+                <button type="button" class="events-action-btn edit" data-action="view-registrations" data-event-id="${safeEventId}" title="View Registrations &amp; Export CSV" style="background: #EFF6FF; color: #1D4ED8; border-color: #BFDBFE;">📋 Registrations</button>
                 <button type="button" class="events-action-btn complete-cert" data-action="end-program-cert" data-event-id="${safeEventId}" title="End Program / Add Certificate Link">🎓 End Program / Certificate</button>
                 <button type="button" class="events-action-btn delete" data-action="delete-event" data-event-id="${safeEventId}" title="Delete Event">Delete</button>
               </div>
@@ -5020,28 +5498,56 @@
               </a>
             ` : ''}
 
+            <!-- Pricing & Member ID Discount Banner -->
+            ${(() => {
+              const fees = SiteStore.calculateEventFees(evt);
+              if (!isUpcoming || fees.baseFee <= 0) return '';
+              return `
+                <div class="event-pricing-banner">
+                  <span class="event-fee-standard">Standard Fee: ₹${fees.baseFee}</span>
+                  ${fees.savings > 0 ? `<span class="event-fee-member-pill">ISHMT Member: ₹${fees.memberFee} (${this.escapeHtml(fees.discountLabel)})</span>` : ''}
+                </div>
+              `;
+            })()}
+
             <!-- CTA Row -->
             <div class="event-card-cta-row">
-              ${isUpcoming ? `
-                <a 
-                  href="${this.escapeHtml(safeRegUrl)}" 
-                  ${hasExternalReg ? 'target="_blank" rel="noopener noreferrer"' : ''}
-                  class="event-btn-register"
-                >
-                  <span>Register Now</span>
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
-                </a>
-                <a 
-                  href="${this.escapeHtml(calendarUrl)}" 
-                  target="_blank" 
-                  rel="noopener noreferrer" 
-                  class="event-btn-calendar"
-                  title="Add event to your Google Calendar"
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line><line x1="12" y1="14" x2="12" y2="18"></line><line x1="10" y1="16" x2="14" y2="16"></line></svg>
-                  <span>Add to Google Calendar</span>
-                </a>
-              ` : `
+              ${isUpcoming ? (() => {
+                const useBuiltIn = evt.registrationMode !== 'external';
+                const registerBtnHtml = useBuiltIn ? `
+                  <button
+                    type="button"
+                    class="event-btn-register"
+                    data-action="open-event-registration"
+                    data-event-id="${this.escapeHtml(evt.id)}"
+                  >
+                    <span>Register Now</span>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
+                  </button>
+                ` : `
+                  <a 
+                    href="${this.escapeHtml(safeRegUrl)}" 
+                    ${hasExternalReg ? 'target="_blank" rel="noopener noreferrer"' : ''}
+                    class="event-btn-register"
+                  >
+                    <span>Register Now</span>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
+                  </a>
+                `;
+                return `
+                  ${registerBtnHtml}
+                  <a 
+                    href="${this.escapeHtml(calendarUrl)}" 
+                    target="_blank" 
+                    rel="noopener noreferrer" 
+                    class="event-btn-calendar"
+                    title="Add event to your Google Calendar"
+                  >
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line><line x1="12" y1="14" x2="12" y2="18"></line><line x1="10" y1="16" x2="14" y2="16"></line></svg>
+                    <span>Add to Google Calendar</span>
+                  </a>
+                `;
+              })() : `
                 ${safeCertUrl ? `
                   <a href="${this.escapeHtml(safeCertUrl)}" target="_blank" rel="noopener noreferrer" class="event-btn-certificate">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"></path><path d="M6 12v5c3 3 9 3 12 0v-5"></path></svg>
@@ -5286,6 +5792,57 @@
           });
         }
 
+        // Live Member Fee Preview in Admin Form
+        const baseFeeInput = form.querySelector('#admin-event-base-fee');
+        const discountTypeInput = form.querySelector('#admin-event-discount-type');
+        const discountValInput = form.querySelector('#admin-event-discount-val');
+        const feePreviewEl = form.querySelector('#admin-event-fee-preview');
+        const updateAdminFeePreview = () => {
+          if (!feePreviewEl) return;
+          const pricing = SiteStore.calculateEventFees({
+            baseFee: baseFeeInput ? baseFeeInput.value : 0,
+            discountType: discountTypeInput ? discountTypeInput.value : 'percent',
+            discountValue: discountValInput ? discountValInput.value : 0
+          });
+          if (pricing.baseFee <= 0) {
+            feePreviewEl.textContent = 'Free Event (No registration fee)';
+          } else if (pricing.savings > 0) {
+            feePreviewEl.textContent = `Standard: ₹${pricing.baseFee} → Member Fee: ₹${pricing.memberFee} (${pricing.discountLabel})`;
+          } else {
+            feePreviewEl.textContent = `Standard Fee: ₹${pricing.baseFee} (No member discount applied)`;
+          }
+        };
+        [baseFeeInput, discountTypeInput, discountValInput].forEach(el => {
+          if (el) {
+            el.addEventListener('input', updateAdminFeePreview);
+            el.addEventListener('change', updateAdminFeePreview);
+          }
+        });
+        updateAdminFeePreview();
+
+        const resetEventAdminForm = () => {
+          form.reset();
+          form.querySelector('#admin-event-edit-id').value = '';
+          form.querySelector('#admin-event-poster-data').value = '';
+          if (form.querySelector('#admin-event-deadline')) form.querySelector('#admin-event-deadline').value = '';
+          if (form.querySelector('#admin-event-cert-url')) form.querySelector('#admin-event-cert-url').value = '';
+          if (form.querySelector('#admin-event-linked-gallery')) form.querySelector('#admin-event-linked-gallery').value = '';
+          if (form.querySelector('#admin-event-reg-mode')) form.querySelector('#admin-event-reg-mode').value = 'builtin';
+          if (form.querySelector('#admin-event-base-fee')) form.querySelector('#admin-event-base-fee').value = '0';
+          if (form.querySelector('#admin-event-discount-type')) form.querySelector('#admin-event-discount-type').value = 'percent';
+          if (form.querySelector('#admin-event-discount-val')) form.querySelector('#admin-event-discount-val').value = '50';
+          if (form.querySelector('#admin-event-upi-id')) form.querySelector('#admin-event-upi-id').value = '';
+          if (form.querySelector('#admin-event-payment-notes')) form.querySelector('#admin-event-payment-notes').value = '';
+          if (form.querySelector('#admin-event-one-per-member')) form.querySelector('#admin-event-one-per-member').checked = true;
+          stagedAttachments = [];
+          renderStagedAttachments();
+          if (previewWrap) previewWrap.style.display = 'none';
+          if (dropPrompt) dropPrompt.style.display = 'block';
+          const submitBtn = form.querySelector('#admin-event-submit-btn');
+          if (submitBtn) submitBtn.textContent = 'Publish Event';
+          updateAdminFeePreview();
+        };
+
         // Form Submit
         form.addEventListener('submit', (e) => {
           e.preventDefault();
@@ -5302,6 +5859,13 @@
           const linkedGalleryPostId = form.querySelector('#admin-event-linked-gallery') ? form.querySelector('#admin-event-linked-gallery').value : '';
           const rawRegLink = form.querySelector('#admin-event-reg-link').value.trim();
           const registrationLink = rawRegLink ? sanitizeUrl(rawRegLink, { allowRelativeHash: true, fallback: '' }) : '';
+          const registrationMode = form.querySelector('#admin-event-reg-mode')?.value === 'external' ? 'external' : 'builtin';
+          const baseFee = Math.max(0, Math.round(Number(form.querySelector('#admin-event-base-fee')?.value) || 0));
+          const discountType = form.querySelector('#admin-event-discount-type')?.value === 'fixed' ? 'fixed' : 'percent';
+          const discountValue = Math.max(0, Number(form.querySelector('#admin-event-discount-val')?.value) || 0);
+          const oneDiscountPerMember = form.querySelector('#admin-event-one-per-member') ? Boolean(form.querySelector('#admin-event-one-per-member').checked) : true;
+          const upiId = (form.querySelector('#admin-event-upi-id')?.value || '').trim().slice(0, 120);
+          const paymentInstructions = (form.querySelector('#admin-event-payment-notes')?.value || '').trim().slice(0, 300);
           const description = form.querySelector('#admin-event-desc').value.trim();
           const posterUrl = sanitizeUrl(form.querySelector('#admin-event-poster-data').value, { allowRelativeHash: false, allowDataMedia: true, fallback: '' });
 
@@ -5321,6 +5885,7 @@
                 ...blueprint.eventsData.events[idx],
                 title, category, dateTime, venue, status, registrationLink, description, posterUrl,
                 deadline, certificateUrl, linkedGalleryPostId,
+                registrationMode, baseFee, discountType, discountValue, oneDiscountPerMember, upiId, paymentInstructions,
                 attachments: [...stagedAttachments]
               };
               App.showToast('Event updated successfully!');
@@ -5334,7 +5899,14 @@
               deadline,
               venue,
               status,
+              registrationMode,
               registrationLink,
+              baseFee,
+              discountType,
+              discountValue,
+              oneDiscountPerMember,
+              upiId,
+              paymentInstructions,
               certificateUrl,
               description,
               posterUrl,
@@ -5348,19 +5920,7 @@
 
           SiteStore.save(blueprint);
 
-          // Reset form
-          form.reset();
-          form.querySelector('#admin-event-edit-id').value = '';
-          form.querySelector('#admin-event-poster-data').value = '';
-          if (form.querySelector('#admin-event-deadline')) form.querySelector('#admin-event-deadline').value = '';
-          if (form.querySelector('#admin-event-cert-url')) form.querySelector('#admin-event-cert-url').value = '';
-          if (form.querySelector('#admin-event-linked-gallery')) form.querySelector('#admin-event-linked-gallery').value = '';
-          stagedAttachments = [];
-          renderStagedAttachments();
-          if (previewWrap) previewWrap.style.display = 'none';
-          if (dropPrompt) dropPrompt.style.display = 'block';
-          const submitBtn = form.querySelector('#admin-event-submit-btn');
-          if (submitBtn) submitBtn.textContent = 'Publish Event';
+          resetEventAdminForm();
 
           // Refresh UI
           PublicRenderer.refreshEventsSection(contentEl);
@@ -5369,21 +5929,53 @@
         // Cancel / Reset Form
         const cancelBtn = contentEl.querySelector('#admin-event-cancel-btn');
         if (cancelBtn) {
-          cancelBtn.addEventListener('click', () => {
-            form.reset();
-            form.querySelector('#admin-event-edit-id').value = '';
-            form.querySelector('#admin-event-poster-data').value = '';
-            if (form.querySelector('#admin-event-deadline')) form.querySelector('#admin-event-deadline').value = '';
-            if (form.querySelector('#admin-event-cert-url')) form.querySelector('#admin-event-cert-url').value = '';
-            if (form.querySelector('#admin-event-linked-gallery')) form.querySelector('#admin-event-linked-gallery').value = '';
-            stagedAttachments = [];
-            renderStagedAttachments();
-            if (previewWrap) previewWrap.style.display = 'none';
-            if (dropPrompt) dropPrompt.style.display = 'block';
-            const submitBtn = form.querySelector('#admin-event-submit-btn');
-            if (submitBtn) submitBtn.textContent = 'Publish Event';
-          });
+          cancelBtn.addEventListener('click', resetEventAdminForm);
         }
+      }
+
+      // 2B. Admin Member ID Registry Section
+      const memberRegistrySection = contentEl.querySelector('#admin-member-registry-section');
+      const renderMemberRegistryTable = () => {
+        if (!memberRegistrySection) return;
+        const tbody = memberRegistrySection.querySelector('#admin-member-registry-tbody');
+        const countEl = memberRegistrySection.querySelector('#admin-member-count');
+        const searchEl = memberRegistrySection.querySelector('#admin-member-search-input');
+        const registryMap = SiteStore.memberRegistry || {};
+        if (countEl) countEl.textContent = String(Object.keys(registryMap).length);
+        if (tbody) tbody.innerHTML = PublicRenderer.generateMemberRegistryRowsHtml(registryMap, searchEl ? searchEl.value : '');
+      };
+      const updateNextMemberIdPreview = () => {
+        if (!memberRegistrySection) return;
+        const progEl = memberRegistrySection.querySelector('#admin-member-prog');
+        const deptEl = memberRegistrySection.querySelector('#admin-member-dept');
+        const yearEl = memberRegistrySection.querySelector('#admin-member-year');
+        const previewEl = memberRegistrySection.querySelector('#admin-member-id-preview');
+        if (!previewEl) return;
+        const nextId = SiteStore.generateNextMemberId(
+          yearEl ? yearEl.value : 2026,
+          progEl ? progEl.value : 'B.Tech',
+          deptEl ? deptEl.value : 'MECHANICAL ENGINEERING'
+        );
+        previewEl.textContent = `Next Auto ID: ${nextId}`;
+      };
+      if (memberRegistrySection && AuthService.isAuthenticated()) {
+        renderMemberRegistryTable();
+        updateNextMemberIdPreview();
+        ['#admin-member-prog', '#admin-member-dept', '#admin-member-year'].forEach(sel => {
+          const el = memberRegistrySection.querySelector(sel);
+          if (el) {
+            el.addEventListener('change', updateNextMemberIdPreview);
+            el.addEventListener('input', updateNextMemberIdPreview);
+          }
+        });
+        const memberSearchEl = memberRegistrySection.querySelector('#admin-member-search-input');
+        if (memberSearchEl) {
+          memberSearchEl.addEventListener('input', renderMemberRegistryTable);
+        }
+        SiteStore.syncMemberRegistryFromCloud(true).then(() => {
+          renderMemberRegistryTable();
+          updateNextMemberIdPreview();
+        });
       }
 
       // 3. Event Roster Actions (Edit, Delete & End Program / Certificate) & Interactive Links
@@ -5399,7 +5991,131 @@
         }
       });
 
-      eventsWrap.addEventListener('click', (e) => {
+      eventsWrap.addEventListener('click', async (e) => {
+        // Public Built-in Event Registration Modal Trigger
+        const openRegBtn = e.target.closest('[data-action="open-event-registration"]');
+        if (openRegBtn) {
+          const eventId = openRegBtn.getAttribute('data-event-id');
+          const blueprint = SiteStore.get();
+          const events = (blueprint.eventsData && blueprint.eventsData.events) || DEFAULT_EVENTS_DATA.events;
+          const evt = events.find(ev => ev.id === eventId);
+          if (evt) PublicRenderer.openEventRegistrationModal(evt);
+          return;
+        }
+
+        // Admin View Event Registrations Modal Trigger
+        const viewRegBtn = e.target.closest('[data-action="view-registrations"]');
+        if (viewRegBtn) {
+          if (!AuthService.isAuthenticated()) return;
+          const eventId = viewRegBtn.getAttribute('data-event-id');
+          const blueprint = SiteStore.get();
+          const events = (blueprint.eventsData && blueprint.eventsData.events) || DEFAULT_EVENTS_DATA.events;
+          const evt = events.find(ev => ev.id === eventId);
+          if (evt) PublicRenderer.openAdminRegistrationsModal(evt);
+          return;
+        }
+
+        // Admin Sync / Seed 48 Members to Cloud
+        if (e.target.closest('#admin-sync-seed-members-btn')) {
+          if (!AuthService.isAuthenticated()) return;
+          const btn = e.target.closest('#admin-sync-seed-members-btn');
+          btn.disabled = true;
+          try {
+            const seedMap = SiteStore.buildInitialSeedRegistryMap();
+            const merged = { ...seedMap, ...(SiteStore.memberRegistry || {}) };
+            if (SiteStore.rtdb) {
+              await SiteStore.rtdb.ref('member_registry').update(merged);
+            }
+            SiteStore.memberRegistry = merged;
+            renderMemberRegistryTable();
+            updateNextMemberIdPreview();
+            App.showToast(`Synced ${Object.keys(merged).length} Member IDs to Firebase cloud!`);
+          } catch (err) {
+            App.showToast('Failed to sync members: ' + (err.message || 'Permission denied'));
+          } finally {
+            btn.disabled = false;
+          }
+          return;
+        }
+
+        // Admin Export Members CSV
+        if (e.target.closest('#admin-export-members-csv-btn')) {
+          if (!AuthService.isAuthenticated()) return;
+          const rows = Object.values(SiteStore.memberRegistry || {}).sort((a, b) => String(a.memberId || '').localeCompare(String(b.memberId || '')));
+          const headers = ['Member_ID', 'Name', 'Programme', 'Department', 'Semester', 'Club_Join_Year', 'Email', 'Status'];
+          const csvRows = [headers, ...rows.map(m => [
+            m.memberId || '', m.name || '', m.programme || '', m.department || '',
+            m.semester || '', String(m.joinYear || 2026), m.email || '', m.status || 'Active'
+          ])];
+          PublicRenderer.downloadCsvFile('ISHMT_Club_Members_Directory.csv', csvRows);
+          App.showToast(`Exported ${rows.length} member records to CSV.`);
+          return;
+        }
+
+        // Admin Add New Member & Auto-Generate Yearly ID
+        if (e.target.closest('#admin-add-member-btn')) {
+          if (!AuthService.isAuthenticated() || !memberRegistrySection) return;
+          const nameInput = memberRegistrySection.querySelector('#admin-member-name');
+          const progEl = memberRegistrySection.querySelector('#admin-member-prog');
+          const deptEl = memberRegistrySection.querySelector('#admin-member-dept');
+          const semEl = memberRegistrySection.querySelector('#admin-member-sem');
+          const yearEl = memberRegistrySection.querySelector('#admin-member-year');
+          const emailEl = memberRegistrySection.querySelector('#admin-member-email');
+
+          const name = (nameInput?.value || '').trim();
+          if (name.length < 2) {
+            App.showToast('Please enter the student full name.');
+            if (nameInput) nameInput.focus();
+            return;
+          }
+          const programme = progEl ? progEl.value : 'B.Tech';
+          const department = deptEl ? deptEl.value : 'MECHANICAL ENGINEERING';
+          const semester = (semEl?.value || 'S3').trim();
+          const joinYear = Number(yearEl?.value) || 2026;
+          const email = (emailEl?.value || '').trim();
+          const newId = SiteStore.generateNextMemberId(joinYear, programme, department);
+
+          await SiteStore.saveMemberRecord({
+            memberId: newId,
+            name,
+            programme,
+            department,
+            semester,
+            joinYear,
+            email,
+            status: 'Active'
+          });
+          if (nameInput) nameInput.value = '';
+          if (emailEl) emailEl.value = '';
+          renderMemberRegistryTable();
+          updateNextMemberIdPreview();
+          return;
+        }
+
+        // Admin Toggle Member Active/Inactive
+        const toggleMemberBtn = e.target.closest('[data-action="toggle-member-status"]');
+        if (toggleMemberBtn) {
+          if (!AuthService.isAuthenticated()) return;
+          const memberId = toggleMemberBtn.getAttribute('data-member-id');
+          const rec = SiteStore.memberRegistry && SiteStore.memberRegistry[memberId];
+          if (!rec) return;
+          const nextStatus = String(rec.status || 'Active').toLowerCase() === 'active' ? 'Inactive' : 'Active';
+          await SiteStore.saveMemberRecord({ ...rec, status: nextStatus });
+          renderMemberRegistryTable();
+          return;
+        }
+
+        // Admin Remove Member ID
+        const deleteMemberBtn = e.target.closest('[data-action="delete-member-id"]');
+        if (deleteMemberBtn) {
+          if (!AuthService.isAuthenticated()) return;
+          const memberId = deleteMemberBtn.getAttribute('data-member-id');
+          await SiteStore.deleteMemberRecord(memberId);
+          renderMemberRegistryTable();
+          updateNextMemberIdPreview();
+          return;
+        }
+
         // Remove Staged Attachment
         const removeAttBtn = e.target.closest('[data-remove-attachment]');
         if (removeAttBtn) {
@@ -5449,8 +6165,23 @@
             gallerySelect.value = evt.linkedGalleryPostId || '';
           }
           form.querySelector('#admin-event-reg-link').value = evt.registrationLink || '';
+          if (form.querySelector('#admin-event-reg-mode')) form.querySelector('#admin-event-reg-mode').value = evt.registrationMode === 'external' ? 'external' : 'builtin';
+          if (form.querySelector('#admin-event-base-fee')) form.querySelector('#admin-event-base-fee').value = String(Number(evt.baseFee) || 0);
+          if (form.querySelector('#admin-event-discount-type')) form.querySelector('#admin-event-discount-type').value = evt.discountType === 'fixed' ? 'fixed' : 'percent';
+          if (form.querySelector('#admin-event-discount-val')) form.querySelector('#admin-event-discount-val').value = String(evt.discountValue !== undefined ? evt.discountValue : 50);
+          if (form.querySelector('#admin-event-upi-id')) form.querySelector('#admin-event-upi-id').value = evt.upiId || '';
+          if (form.querySelector('#admin-event-payment-notes')) form.querySelector('#admin-event-payment-notes').value = evt.paymentInstructions || '';
+          if (form.querySelector('#admin-event-one-per-member')) form.querySelector('#admin-event-one-per-member').checked = evt.oneDiscountPerMember !== false;
           form.querySelector('#admin-event-desc').value = evt.description || '';
           form.querySelector('#admin-event-poster-data').value = evt.posterUrl || '';
+
+          const feePreviewEl = form.querySelector('#admin-event-fee-preview');
+          if (feePreviewEl) {
+            const p = SiteStore.calculateEventFees(evt);
+            feePreviewEl.textContent = p.baseFee <= 0
+              ? 'Free Event (No registration fee)'
+              : (p.savings > 0 ? `Standard: ₹${p.baseFee} → Member Fee: ₹${p.memberFee} (${p.discountLabel})` : `Standard Fee: ₹${p.baseFee}`);
+          }
 
           stagedAttachments = Array.isArray(evt.attachments) ? deepClone(evt.attachments) : [];
           renderStagedAttachments();
@@ -5546,6 +6277,9 @@
         }
       });
 
+      // Bind Registration & Admin Registrations Modals (One-time DOM listeners)
+      this.initRegistrationModals();
+
       // Bind End Program & Certificate Modal Form Submit Handler
       const certModal = document.getElementById('end-program-cert-modal');
       const certForm = document.getElementById('end-program-cert-form');
@@ -5585,6 +6319,382 @@
           }
         });
       }
+    },
+
+    downloadCsvFile(filename, rows) {
+      const escapeCsvCell = (val, forceString = true) => {
+        let s = String(val === undefined || val === null ? '' : val);
+        if (forceString && /^[=+\-@\t\r]/.test(s)) {
+          s = `'${s}`;
+        }
+        return `"${s.replace(/"/g, '""')}"`;
+      };
+      const lines = rows.map(row =>
+        row.map(cell => escapeCsvCell(cell, typeof cell !== 'number')).join(',')
+      );
+      const csvContent = '\uFEFF' + lines.join('\r\n');
+      const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    },
+
+    initRegistrationModals() {
+      const regModal = document.getElementById('event-registration-modal');
+      const regForm = document.getElementById('event-registration-form');
+      if (regModal && regForm && !regForm.dataset.bound) {
+        regForm.dataset.bound = 'true';
+
+        const refreshRegModalPricing = () => {
+          const evt = this._activeRegEvent;
+          if (!evt) return;
+          const state = this._regMemberState || { valid: false, alreadyClaimed: false };
+          const pricing = SiteStore.calculateEventFees(evt);
+          const selectedRadio = regForm.querySelector('input[name="reg-is-member"]:checked');
+          const isMemberYes = selectedRadio && selectedRadio.value === 'Yes';
+
+          const memberSection = document.getElementById('reg-member-id-section');
+          if (memberSection) memberSection.classList.toggle('hidden', !isMemberYes);
+
+          const eligibleDiscount = isMemberYes
+            && state.valid
+            && !(evt.oneDiscountPerMember !== false && state.alreadyClaimed);
+
+          const finalFee = eligibleDiscount ? pricing.memberFee : pricing.baseFee;
+          const discountApplied = eligibleDiscount && pricing.savings > 0;
+
+          const strikeEl = document.getElementById('reg-original-fee-strike');
+          const finalEl = document.getElementById('reg-final-fee-display');
+          const pillEl = document.getElementById('reg-discount-status-pill');
+          const paymentSection = document.getElementById('reg-payment-section');
+          const upiDisplay = document.getElementById('reg-upi-display');
+          const txInput = document.getElementById('reg-transaction-id');
+
+          if (strikeEl) {
+            strikeEl.textContent = `₹${pricing.baseFee}`;
+            strikeEl.classList.toggle('hidden', !discountApplied);
+          }
+          if (finalEl) {
+            finalEl.textContent = finalFee > 0 ? `₹${finalFee}` : 'Free';
+          }
+          if (pillEl) {
+            pillEl.textContent = discountApplied ? `✓ ${pricing.discountLabel} (Save ₹${pricing.savings})` : '';
+            pillEl.classList.toggle('hidden', !discountApplied);
+          }
+          if (paymentSection) {
+            paymentSection.classList.toggle('hidden', finalFee <= 0);
+          }
+          if (upiDisplay && finalFee > 0) {
+            const upiText = evt.upiId ? `UPI ID: ${this.escapeHtml(evt.upiId)}` : 'Pay at ISHMT TKMCE Desk / Event UPI';
+            const notesText = evt.paymentInstructions ? `<div style="margin-top:0.25rem;">${this.escapeHtml(evt.paymentInstructions)}</div>` : '';
+            upiDisplay.innerHTML = `<div style="font-weight:700; color:#8B0D1A;">Pay ₹${finalFee} &bull; ${upiText}</div>${notesText}`;
+          }
+          if (txInput) {
+            txInput.required = finalFee > 0;
+          }
+        };
+        this._refreshRegModalPricing = refreshRegModalPricing;
+
+        regForm.querySelectorAll('input[name="reg-is-member"]').forEach(radio => {
+          radio.addEventListener('change', () => {
+            refreshRegModalPricing();
+            if (radio.checked && radio.value === 'Yes') {
+              const idInput = document.getElementById('reg-member-id-input');
+              if (idInput) setTimeout(() => idInput.focus(), 40);
+            }
+          });
+        });
+
+        const memberIdInput = document.getElementById('reg-member-id-input');
+        const verifyBtn = document.getElementById('reg-verify-member-btn');
+        const feedbackEl = document.getElementById('reg-member-verify-feedback');
+
+        if (memberIdInput) {
+          memberIdInput.addEventListener('input', () => {
+            this._regMemberState = { valid: false, memberId: '', maskedName: '', alreadyClaimed: false };
+            if (feedbackEl) {
+              feedbackEl.textContent = '';
+              feedbackEl.className = 'reg-verify-feedback';
+            }
+            refreshRegModalPricing();
+          });
+        }
+
+        if (verifyBtn) {
+          verifyBtn.addEventListener('click', async () => {
+            const evt = this._activeRegEvent;
+            if (!evt || !memberIdInput) return;
+            const rawId = memberIdInput.value.trim().toUpperCase();
+            verifyBtn.disabled = true;
+            verifyBtn.textContent = 'Checking...';
+            if (feedbackEl) {
+              feedbackEl.textContent = '';
+              feedbackEl.className = 'reg-verify-feedback';
+            }
+            try {
+              const res = await SiteStore.verifyMemberId(rawId, evt.id);
+              if (res.valid && evt.oneDiscountPerMember !== false && res.alreadyClaimed) {
+                this._regMemberState = { valid: true, memberId: res.memberId, maskedName: res.maskedName, alreadyClaimed: true };
+                if (feedbackEl) {
+                  feedbackEl.textContent = `Member ID ${res.memberId} (${res.maskedName}) was already used to claim a discount for this event.`;
+                  feedbackEl.className = 'reg-verify-feedback is-error';
+                }
+              } else if (res.valid) {
+                this._regMemberState = { valid: true, memberId: res.memberId, maskedName: res.maskedName, alreadyClaimed: false };
+                if (feedbackEl) {
+                  feedbackEl.textContent = `✓ Verified: ${res.maskedName} (${res.memberId}) — Member discount unlocked!`;
+                  feedbackEl.className = 'reg-verify-feedback is-success';
+                }
+              } else {
+                this._regMemberState = { valid: false, memberId: '', maskedName: '', alreadyClaimed: false };
+                if (feedbackEl) {
+                  feedbackEl.textContent = res.error || 'Member ID could not be verified.';
+                  feedbackEl.className = 'reg-verify-feedback is-error';
+                }
+              }
+            } finally {
+              verifyBtn.disabled = false;
+              verifyBtn.textContent = 'Verify ID';
+              refreshRegModalPricing();
+            }
+          });
+        }
+
+        regForm.addEventListener('submit', async (e) => {
+          e.preventDefault();
+          const evt = this._activeRegEvent;
+          if (!evt) return;
+
+          const errEl = document.getElementById('reg-form-error');
+          const okEl = document.getElementById('reg-form-success');
+          const submitBtn = document.getElementById('reg-submit-btn');
+          if (errEl) { errEl.textContent = ''; errEl.classList.add('hidden'); }
+          if (okEl) { okEl.textContent = ''; okEl.classList.add('hidden'); }
+
+          const selectedRadio = regForm.querySelector('input[name="reg-is-member"]:checked');
+          const payload = {
+            Full_Name: document.getElementById('reg-full-name')?.value || '',
+            Email: document.getElementById('reg-email')?.value || '',
+            Phone: document.getElementById('reg-phone')?.value || '',
+            Is_Member: selectedRadio ? selectedRadio.value : 'No',
+            Member_ID: document.getElementById('reg-member-id-input')?.value || '',
+            Transaction_ID: document.getElementById('reg-transaction-id')?.value || ''
+          };
+
+          if (submitBtn) {
+            submitBtn.disabled = true;
+            submitBtn.textContent = 'Submitting...';
+          }
+
+          try {
+            const res = await SiteStore.submitEventRegistration(evt, payload);
+            if (!res.ok) {
+              if (errEl) {
+                errEl.textContent = res.error || 'Unable to complete registration.';
+                errEl.classList.remove('hidden');
+              }
+              return;
+            }
+            const r = res.registration;
+            if (okEl) {
+              okEl.textContent = `✓ Registered! ${r.Full_Name} • Fee: ${r.Fee > 0 ? '₹' + r.Fee : 'Free'}${r.Member_ID ? ' • Member ID: ' + r.Member_ID : ''} • Ref: ${r.id}`;
+              okEl.classList.remove('hidden');
+            }
+            if (submitBtn) submitBtn.classList.add('hidden');
+            App.showToast(`Registration confirmed for ${evt.title}!`);
+          } finally {
+            if (submitBtn) {
+              submitBtn.disabled = false;
+              submitBtn.textContent = 'Complete Registration';
+            }
+          }
+        });
+
+        regModal.addEventListener('click', (e) => {
+          if (e.target === regModal) regModal.classList.add('hidden');
+        });
+      }
+
+      // Admin Registrations Viewer Modal Listeners
+      const adminRegModal = document.getElementById('admin-registrations-modal');
+      if (adminRegModal && !adminRegModal.dataset.bound) {
+        adminRegModal.dataset.bound = 'true';
+
+        const searchInput = document.getElementById('admin-reg-search-input');
+        if (searchInput) {
+          searchInput.addEventListener('input', () => this.renderAdminRegistrationsTable());
+        }
+
+        const exportCsvBtn = document.getElementById('admin-reg-export-csv-btn');
+        if (exportCsvBtn) {
+          exportCsvBtn.addEventListener('click', () => {
+            if (!AuthService.isAuthenticated()) return;
+            const evt = this._activeAdminRegEvent;
+            const rows = this._activeAdminRegRows || [];
+            const headers = ['Timestamp', 'Full_Name', 'Email', 'Phone', 'Is_Member', 'Member_ID', 'Fee', 'Transaction_ID'];
+            const csvRows = [headers, ...rows.map(r => [
+              r.Timestamp || '',
+              r.Full_Name || '',
+              r.Email || '',
+              r.Phone || '',
+              r.Is_Member || 'No',
+              r.Member_ID || '',
+              Number(r.Fee) || 0,
+              r.Transaction_ID || 'FREE'
+            ])];
+            const safeSlug = String((evt && evt.title) || 'event').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'event';
+            this.downloadCsvFile(`${safeSlug}-registrations.csv`, csvRows);
+            App.showToast(`Exported ${rows.length} registrations to CSV.`);
+          });
+        }
+
+        const tbody = document.getElementById('admin-reg-tbody');
+        if (tbody) {
+          tbody.addEventListener('click', async (e) => {
+            const delBtn = e.target.closest('[data-action="delete-reg-row"]');
+            if (!delBtn || !AuthService.isAuthenticated() || !this._activeAdminRegEvent) return;
+            const regId = delBtn.getAttribute('data-reg-id');
+            const memberId = delBtn.getAttribute('data-member-id') || '';
+            const ok = await SiteStore.deleteEventRegistration(this._activeAdminRegEvent.id, regId, memberId);
+            if (ok) {
+              this._activeAdminRegRows = (this._activeAdminRegRows || []).filter(r => r.id !== regId);
+              this.renderAdminRegistrationsTable();
+            }
+          });
+        }
+
+        adminRegModal.addEventListener('click', (e) => {
+          if (e.target === adminRegModal) adminRegModal.classList.add('hidden');
+        });
+      }
+    },
+
+    openEventRegistrationModal(evt) {
+      const regModal = document.getElementById('event-registration-modal');
+      const regForm = document.getElementById('event-registration-form');
+      if (!regModal || !regForm || !evt) return;
+
+      this.initRegistrationModals();
+      this._activeRegEvent = evt;
+      this._regMemberState = { valid: false, memberId: '', maskedName: '', alreadyClaimed: false };
+
+      regForm.reset();
+      const targetIdEl = document.getElementById('reg-target-event-id');
+      const titleEl = document.getElementById('reg-modal-event-title');
+      const metaEl = document.getElementById('reg-modal-event-meta');
+      const feedbackEl = document.getElementById('reg-member-verify-feedback');
+      const errEl = document.getElementById('reg-form-error');
+      const okEl = document.getElementById('reg-form-success');
+      const submitBtn = document.getElementById('reg-submit-btn');
+
+      if (targetIdEl) targetIdEl.value = evt.id || '';
+      if (titleEl) titleEl.textContent = evt.title || 'Event Registration';
+      if (metaEl) metaEl.textContent = `${this.formatEventDate(evt.dateTime)}${evt.venue ? ' • ' + evt.venue : ''}`;
+      if (feedbackEl) { feedbackEl.textContent = ''; feedbackEl.className = 'reg-verify-feedback'; }
+      if (errEl) { errEl.textContent = ''; errEl.classList.add('hidden'); }
+      if (okEl) { okEl.textContent = ''; okEl.classList.add('hidden'); }
+      if (submitBtn) {
+        submitBtn.classList.remove('hidden');
+        submitBtn.disabled = false;
+        submitBtn.textContent = 'Complete Registration';
+      }
+
+      const defaultNoRadio = regForm.querySelector('input[name="reg-is-member"][value="No"]');
+      if (defaultNoRadio) defaultNoRadio.checked = true;
+
+      if (typeof this._refreshRegModalPricing === 'function') {
+        this._refreshRegModalPricing();
+      }
+
+      regModal.classList.remove('hidden');
+      const fullNameEl = document.getElementById('reg-full-name');
+      if (fullNameEl) setTimeout(() => fullNameEl.focus(), 60);
+    },
+
+    async openAdminRegistrationsModal(evt) {
+      if (!AuthService.isAuthenticated() || !evt) return;
+      this.initRegistrationModals();
+      this._activeAdminRegEvent = evt;
+      this._activeAdminRegRows = [];
+
+      const modal = document.getElementById('admin-registrations-modal');
+      const titleEl = document.getElementById('admin-reg-modal-title');
+      const searchEl = document.getElementById('admin-reg-search-input');
+      const tbody = document.getElementById('admin-reg-tbody');
+      if (!modal) return;
+
+      if (titleEl) titleEl.textContent = `Registrations: ${evt.title}`;
+      if (searchEl) searchEl.value = '';
+      if (tbody) tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding:1.5rem; color:#6B7280;">Loading registrations from Firebase...</td></tr>';
+
+      modal.classList.remove('hidden');
+      const rows = await SiteStore.fetchEventRegistrations(evt.id);
+      this._activeAdminRegRows = rows;
+      this.renderAdminRegistrationsTable();
+    },
+
+    renderAdminRegistrationsTable() {
+      const rows = this._activeAdminRegRows || [];
+      const statsEl = document.getElementById('admin-reg-stats-row');
+      const searchEl = document.getElementById('admin-reg-search-input');
+      const tbody = document.getElementById('admin-reg-tbody');
+
+      const memberCount = rows.filter(r => r.Is_Member === 'Yes').length;
+      const nonMemberCount = rows.length - memberCount;
+      const totalFees = rows.reduce((sum, r) => sum + (Number(r.Fee) || 0), 0);
+
+      if (statsEl) {
+        statsEl.innerHTML = `
+          <div class="admin-reg-stat-box"><span>Total</span><strong>${rows.length}</strong></div>
+          <div class="admin-reg-stat-box"><span>Members</span><strong>${memberCount}</strong></div>
+          <div class="admin-reg-stat-box"><span>Non-Members</span><strong>${nonMemberCount}</strong></div>
+          <div class="admin-reg-stat-box"><span>Fees Collected</span><strong>₹${totalFees}</strong></div>
+        `;
+      }
+
+      if (!tbody) return;
+      const q = String(searchEl ? searchEl.value : '').trim().toLowerCase();
+      const filtered = q
+        ? rows.filter(r =>
+            String(r.Full_Name || '').toLowerCase().includes(q) ||
+            String(r.Member_ID || '').toLowerCase().includes(q) ||
+            String(r.Email || '').toLowerCase().includes(q) ||
+            String(r.Transaction_ID || '').toLowerCase().includes(q) ||
+            String(r.Phone || '').toLowerCase().includes(q)
+          )
+        : rows;
+
+      if (!filtered.length) {
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding:1.75rem; color:#6B7280;">No registrations found for this event yet.</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = filtered.map(r => {
+        const tsDisplay = r.Timestamp ? new Date(r.Timestamp).toLocaleString('en-IN', { dateStyle: 'short', timeStyle: 'short' }) : '—';
+        const feeVal = Number(r.Fee) || 0;
+        const safeId = this.escapeHtml(r.id || '');
+        const safeMemberId = this.escapeHtml(r.Member_ID || '');
+        return `
+          <tr>
+            <td title="${this.escapeHtml(r.Timestamp || '')}" style="font-size:0.75rem; color:#6B7280; white-space:nowrap;">${this.escapeHtml(tsDisplay)}</td>
+            <td style="font-weight:600; color:#111827;">${this.escapeHtml(r.Full_Name || '')}</td>
+            <td style="font-size:0.8rem;">${this.escapeHtml(r.Email || '')}</td>
+            <td style="font-size:0.8rem; white-space:nowrap;">${this.escapeHtml(r.Phone || '')}</td>
+            <td><span class="reg-member-badge ${r.Is_Member === 'Yes' ? 'yes' : 'no'}">${this.escapeHtml(r.Is_Member || 'No')}</span></td>
+            <td style="font-family:monospace; font-weight:700; color:#8B0D1A;">${safeMemberId || '—'}</td>
+            <td style="font-weight:700; color:#047857;">${feeVal > 0 ? `₹${feeVal}` : 'Free'}</td>
+            <td style="font-family:monospace; font-size:0.78rem;">${this.escapeHtml(r.Transaction_ID || 'FREE')}</td>
+            <td>
+              <button type="button" class="events-action-btn delete" data-action="delete-reg-row" data-reg-id="${safeId}" data-member-id="${safeMemberId}">Delete</button>
+            </td>
+          </tr>
+        `;
+      }).join('');
     },
 
     refreshEventsSection(contentEl) {

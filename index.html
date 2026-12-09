@@ -800,6 +800,147 @@
     </div>
   </div>
 
+  <!-- ======================================================================
+       MODAL: BUILT-IN EVENT REGISTRATION WITH MEMBER ID DISCOUNT
+       ====================================================================== -->
+  <div id="event-registration-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="reg-modal-event-title">
+    <div class="modal-card reg-modal-card">
+      <div class="modal-header">
+        <div>
+          <span class="reg-modal-eyebrow">ISHMT TKMCE Event Registration</span>
+          <h3 class="modal-title" id="reg-modal-event-title">Register for Event</h3>
+          <p class="modal-desc" id="reg-modal-event-meta"></p>
+        </div>
+        <button type="button" class="modal-close-btn" id="reg-modal-close" data-close="event-registration-modal">&times;</button>
+      </div>
+
+      <form id="event-registration-form" class="modal-body reg-modal-body">
+        <input type="hidden" id="reg-target-event-id" value="" />
+
+        <!-- Live Fee & Discount Summary Card -->
+        <div class="reg-fee-summary-card" id="reg-fee-summary-card">
+          <div>
+            <div class="reg-fee-label">Registration Fee</div>
+            <div class="reg-fee-amounts">
+              <span id="reg-original-fee-strike" class="reg-original-strike hidden">₹200</span>
+              <span id="reg-final-fee-display" class="reg-final-fee">Free</span>
+            </div>
+          </div>
+          <div id="reg-discount-status-pill" class="reg-discount-pill hidden">Member Discount Applied</div>
+        </div>
+
+        <div class="reg-fields-grid">
+          <div class="reg-field col-span-2">
+            <label for="reg-full-name">Full Name *</label>
+            <input type="text" id="reg-full-name" class="form-input" placeholder="e.g. Denny J Mangalathu" required maxlength="100" />
+          </div>
+
+          <div class="reg-field">
+            <label for="reg-email">Email Address *</label>
+            <input type="email" id="reg-email" class="form-input" placeholder="student@tkmce.ac.in" required maxlength="254" />
+          </div>
+
+          <div class="reg-field">
+            <label for="reg-phone">Phone / WhatsApp Number *</label>
+            <input type="tel" id="reg-phone" class="form-input" placeholder="+91 9876543210" required maxlength="20" />
+          </div>
+        </div>
+
+        <!-- ISHMT Member ID Verification Box -->
+        <div class="reg-member-verify-box" id="reg-member-verify-box">
+          <div class="reg-member-question-row">
+            <span class="reg-member-q-label">Are you an ISHMT TKMCE Member?</span>
+            <div class="reg-member-toggle-group">
+              <label class="reg-radio-pill">
+                <input type="radio" name="reg-is-member" value="No" checked />
+                <span>No (Standard)</span>
+              </label>
+              <label class="reg-radio-pill">
+                <input type="radio" name="reg-is-member" value="Yes" />
+                <span>Yes (Member Discount)</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="reg-member-id-section" class="reg-member-id-section hidden">
+            <label for="reg-member-id-input">Enter Your ISHMT Member ID *</label>
+            <div class="reg-member-id-row">
+              <input type="text" id="reg-member-id-input" class="form-input" placeholder="e.g. 26BME001" maxlength="20" style="text-transform: uppercase;" />
+              <button type="button" id="reg-verify-member-btn" class="btn btn-primary reg-verify-btn">Verify ID</button>
+            </div>
+            <div id="reg-member-verify-feedback" class="reg-verify-feedback"></div>
+          </div>
+        </div>
+
+        <!-- Payment & Transaction ID Section (shown when payable fee > 0) -->
+        <div id="reg-payment-section" class="reg-payment-section hidden">
+          <div class="reg-payment-info" id="reg-payment-instructions-box">
+            <strong>Payment Details:</strong>
+            <div id="reg-upi-display"></div>
+          </div>
+          <div class="reg-field">
+            <label for="reg-transaction-id">UPI / Payment Transaction ID *</label>
+            <input type="text" id="reg-transaction-id" class="form-input" placeholder="Enter 12-digit UTR / UPI Transaction ID" maxlength="100" />
+          </div>
+        </div>
+
+        <div id="reg-form-error" class="reg-form-error hidden"></div>
+        <div id="reg-form-success" class="reg-form-success hidden"></div>
+
+        <div class="modal-actions" style="padding: 1rem 0 0; margin-top: 0.25rem; border-top: 1px solid var(--studio-panel-border);">
+          <button type="button" class="btn btn-ghost" data-close="event-registration-modal">Close</button>
+          <button type="submit" class="btn btn-primary" id="reg-submit-btn">Complete Registration</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       MODAL: ADMIN REGISTRATIONS VIEWER & EXCEL/CSV EXPORT
+       ====================================================================== -->
+  <div id="admin-registrations-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="admin-reg-modal-title">
+    <div class="modal-card admin-reg-modal-card">
+      <div class="modal-header">
+        <div>
+          <span class="reg-modal-eyebrow">Admin Only • Registrations Sheet</span>
+          <h3 class="modal-title" id="admin-reg-modal-title">Event Registrations</h3>
+          <p class="modal-desc" id="admin-reg-modal-subtitle">Columns match your Excel Registrations sheet (Timestamp, Full_Name, Email, Phone, Is_Member, Member_ID, Fee, Transaction_ID)</p>
+        </div>
+        <button type="button" class="modal-close-btn" data-close="admin-registrations-modal">&times;</button>
+      </div>
+
+      <div class="modal-body" style="padding: 1.25rem 1.5rem; max-height: 75vh; overflow-y: auto;">
+        <div id="admin-reg-stats-row" class="admin-reg-stats-row"></div>
+
+        <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 1rem;">
+          <input type="text" id="admin-reg-search-input" class="form-input" placeholder="Search by Name, Member ID, Email, or Txn ID..." style="max-width: 320px;" />
+          <button type="button" id="admin-reg-export-csv-btn" class="btn btn-primary" style="background: #047857; border-color: #047857;">
+            📥 Export CSV (Excel / Google Sheets Ready)
+          </button>
+        </div>
+
+        <div class="admin-reg-table-wrap">
+          <table class="admin-reg-table">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>Full_Name</th>
+                <th>Email</th>
+                <th>Phone</th>
+                <th>Is_Member</th>
+                <th>Member_ID</th>
+                <th>Fee</th>
+                <th>Transaction_ID</th>
+                <th>Action</th>
+              </tr>
+            </thead>
+            <tbody id="admin-reg-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Global Floating Toast Notification -->
   <div id="toast-notification" class="toast-notification" role="alert" aria-live="polite"></div>
 
@@ -809,6 +950,6 @@
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js" integrity="sha384-Ke0FJhH7LyRqDxZ0wt+/OXV38yfQVu7g9VPEEGjYmB4RVOY/ta04uecRhsMwT7V3" crossorigin="anonymous"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-database-compat.js" integrity="sha384-g5H2aNdtgRBYOBLsuOAuHvUXWnw4bswmU+tYjmGc1G3JfKxl79uWwV4sQarJsLwu" crossorigin="anonymous"></script>
 
-  <script src="main.js?v=20261202_comment_moderation"></script>
+  <script src="main.js?v=20261209_member_registration"></script>
 </body>
 </html>
