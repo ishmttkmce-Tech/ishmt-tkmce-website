@@ -81,12 +81,25 @@
         ".validate": "newData.hasChildren(['memberId', 'name', 'programme', 'department', 'semester', 'joinYear', 'status']) && newData.child('memberId').isString() && newData.child('name').isString() && newData.child('status').isString()"
       }
     },
+    "event_pricing": {
+      ".read": true,
+      ".write": "auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true)",
+      "$eventId": {
+        ".validate": "newData.hasChildren(['status', 'registrationMode', 'baseFee', 'memberFee', 'oneDiscountPerMember'])",
+        "status": { ".validate": "newData.val() === 'Upcoming' || newData.val() === 'Completed'" },
+        "registrationMode": { ".validate": "newData.val() === 'builtin' || newData.val() === 'external'" },
+        "baseFee": { ".validate": "newData.isNumber() && newData.val() >= 0" },
+        "memberFee": { ".validate": "newData.isNumber() && newData.val() >= 0" },
+        "oneDiscountPerMember": { ".validate": "newData.isBoolean()" },
+        "$other": { ".validate": false }
+      }
+    },
     "event_member_claims": {
       "$eventId": {
         "$memberId": {
           ".read": true,
-          ".write": "(!data.exists() && newData.exists()) || (auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true))",
-          ".validate": "newData.isBoolean() || newData.hasChildren(['claimedAt'])"
+          ".write": "(!data.exists() && newData.exists() && root.child('member_registry').child($memberId).child('status').val() === 'Active' && root.child('event_pricing').child($eventId).child('status').val() === 'Upcoming') || (auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true))",
+          ".validate": "newData.isBoolean() || (newData.hasChildren(['claimedAt']) && newData.child('claimedAt').isString())"
         }
       }
     },
@@ -96,12 +109,12 @@
       "$eventId": {
         "$regId": {
           ".write": "(!data.exists() && newData.exists()) || (auth != null && auth.token.email_verified === true && (auth.token.admin === true || root.child('admins').child(auth.uid).val() === true))",
-          ".validate": "newData.hasChildren(['id', 'Timestamp', 'Full_Name', 'Email', 'Phone', 'Is_Member', 'Fee', 'Transaction_ID']) && (newData.child('Is_Member').val() === 'No' || (newData.child('Member_ID').isString() && newData.child('Member_ID').val().length >= 5))",
-          "id": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 100" },
+          ".validate": "$regId.matches(/^reg-[0-9]+-[a-z0-9]{4,8}$/) && newData.hasChildren(['id', 'Timestamp', 'Full_Name', 'Email', 'Phone', 'Is_Member', 'Fee', 'Transaction_ID']) && root.child('event_pricing').child($eventId).child('status').val() === 'Upcoming' && root.child('event_pricing').child($eventId).child('registrationMode').val() !== 'external' && ((newData.child('Is_Member').val() === 'No' && newData.child('Fee').val() === root.child('event_pricing').child($eventId).child('baseFee').val()) || (newData.child('Is_Member').val() === 'Yes' && newData.child('Member_ID').isString() && root.child('member_registry').child(newData.child('Member_ID').val()).child('status').val() === 'Active' && newData.child('Fee').val() === root.child('event_pricing').child($eventId).child('memberFee').val() && (root.child('event_pricing').child($eventId).child('oneDiscountPerMember').val() === false || !root.child('event_member_claims').child($eventId).child(newData.child('Member_ID').val()).exists())))",
+          "id": { ".validate": "newData.isString() && newData.val() === $regId && newData.val().length <= 100" },
           "Timestamp": { ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64" },
           "Full_Name": { ".validate": "newData.isString() && newData.val().length >= 2 && newData.val().length <= 100" },
-          "Email": { ".validate": "newData.isString() && newData.val().length >= 3 && newData.val().length <= 254" },
-          "Phone": { ".validate": "newData.isString() && newData.val().length >= 7 && newData.val().length <= 25" },
+          "Email": { ".validate": "newData.isString() && newData.val().length >= 3 && newData.val().length <= 254 && newData.val().matches(/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/)" },
+          "Phone": { ".validate": "newData.isString() && newData.val().matches(/^[0-9+\\-()\\s]{7,25}$/)" },
           "Is_Member": { ".validate": "newData.val() === 'Yes' || newData.val() === 'No'" },
           "Member_ID": { ".validate": "newData.isString() && newData.val().length <= 24" },
           "Fee": { ".validate": "newData.isNumber() && newData.val() >= 0" },

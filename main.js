@@ -1637,7 +1637,7 @@
       }
 
       const nowIso = new Date().toISOString();
-      const regId = 'reg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+      const regId = 'reg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6).padEnd(4, '0');
       const record = {
         id: regId,
         Timestamp: nowIso,
@@ -1990,8 +1990,24 @@
       if (this.rtdb) {
         try {
           await this.rtdb.ref('ishmt_master_blueprint').set(serialized);
+          const eventPricingMap = {};
+          const evtsList = (sanitized.eventsData && Array.isArray(sanitized.eventsData.events))
+            ? sanitized.eventsData.events
+            : [];
+          evtsList.forEach(ev => {
+            if (!ev || !ev.id) return;
+            const pricing = this.calculateEventFees(ev);
+            eventPricingMap[ev.id] = {
+              status: String(ev.status || 'Upcoming'),
+              registrationMode: ev.registrationMode === 'external' ? 'external' : 'builtin',
+              baseFee: pricing.baseFee,
+              memberFee: pricing.memberFee,
+              oneDiscountPerMember: ev.oneDiscountPerMember !== false
+            };
+          });
+          await this.rtdb.ref('event_pricing').set(eventPricingMap);
           savedToRtdb = true;
-          console.log('[SiteStore] Saved blueprint to Firebase Realtime Database SDK with authenticated token.');
+          console.log('[SiteStore] Saved blueprint and event_pricing to Firebase Realtime Database SDK with verified admin auth.');
         } catch (rtErr) {
           console.warn('[SiteStore] RTDB SDK write notice:', rtErr.message);
         }

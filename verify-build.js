@@ -290,9 +290,10 @@ assert(jsContent.includes('openEventRegistrationModal'), 'main.js defines Public
 assert(jsContent.includes('openAdminRegistrationsModal'), 'main.js defines PublicRenderer.openAdminRegistrationsModal');
 assert(
   Boolean(dbRules.rules?.member_registry)
+  && Boolean(dbRules.rules?.event_pricing)
   && Boolean(dbRules.rules?.event_member_claims)
   && Boolean(dbRules.rules?.event_registrations),
-  'database.rules.json defines member_registry, event_member_claims, and event_registrations rules'
+  'database.rules.json defines member_registry, event_pricing, event_member_claims, and event_registrations rules'
 );
 
 console.log('\n----------------------------------------');
