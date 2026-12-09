@@ -1519,6 +1519,13 @@
       }
     },
 
+    isEventDeadlinePassed(evt) {
+      const raw = evt && evt.deadline ? String(evt.deadline).trim() : '';
+      if (!raw) return false;
+      const dt = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? new Date(`${raw}T23:59:59`) : new Date(raw);
+      return !Number.isNaN(dt.getTime()) && Date.now() > dt.getTime();
+    },
+
     calculateEventFees(evt) {
       const baseFee = Math.max(0, Math.round(Number(evt && evt.baseFee) || 0));
       const discountType = (evt && evt.discountType === 'fixed') ? 'fixed' : 'percent';
@@ -1593,9 +1600,13 @@
 
     async submitEventRegistration(evt, payload) {
       if (!evt || !evt.id) return { ok: false, error: 'Invalid event selected.' };
+      if ((evt.status || 'Upcoming') !== 'Upcoming' || this.isEventDeadlinePassed(evt)) {
+        return { ok: false, error: 'Registrations are closed for this event.' };
+      }
       const fullName = String(payload.Full_Name || '').trim().slice(0, 100);
       const email = String(payload.Email || '').trim().slice(0, 254);
       const phone = String(payload.Phone || '').trim().slice(0, 25);
+      const phoneCompact = phone.replace(/\s+/g, '');
       const isMember = payload.Is_Member === 'Yes' ? 'Yes' : 'No';
       const memberId = isMember === 'Yes'
         ? String(payload.Member_ID || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '')
@@ -1604,7 +1615,7 @@
 
       if (fullName.length < 2) return { ok: false, error: 'Please enter your full name.' };
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { ok: false, error: 'Please enter a valid email address.' };
-      if (phone.length < 7) return { ok: false, error: 'Please enter a valid phone / WhatsApp number.' };
+      if (phoneCompact.length < 7) return { ok: false, error: 'Please enter a valid phone / WhatsApp number.' };
 
       const pricing = this.calculateEventFees(evt);
       let finalFee = pricing.baseFee;
@@ -1641,10 +1652,13 @@
 
       if (this.rtdb) {
         try {
+          const updates = {
+            [`event_registrations/${evt.id}/${regId}`]: record
+          };
           if (isMember === 'Yes' && memberId && evt.oneDiscountPerMember !== false) {
-            await this.rtdb.ref(`event_member_claims/${evt.id}/${memberId}`).set({ claimedAt: nowIso });
+            updates[`event_member_claims/${evt.id}/${memberId}`] = { claimedAt: nowIso };
           }
-          await this.rtdb.ref(`event_registrations/${evt.id}/${regId}`).set(record);
+          await this.rtdb.ref().update(updates);
         } catch (err) {
           console.warn('[SiteStore] Registration write failed:', err && err.message ? err.message : err);
           return {
@@ -5501,7 +5515,16 @@
             <!-- Pricing & Member ID Discount Banner -->
             ${(() => {
               const fees = SiteStore.calculateEventFees(evt);
-              if (!isUpcoming || fees.baseFee <= 0) return '';
+              const deadlinePassed = SiteStore.isEventDeadlinePassed(evt);
+              if (!isUpcoming || deadlinePassed) return '';
+              if (fees.baseFee <= 0) {
+                return `
+                  <div class="event-pricing-banner">
+                    <span class="event-fee-standard">Registration Fee: Free</span>
+                    <span class="event-fee-free-pill">Open to All</span>
+                  </div>
+                `;
+              }
               return `
                 <div class="event-pricing-banner">
                   <span class="event-fee-standard">Standard Fee: ₹${fees.baseFee}</span>
@@ -5513,8 +5536,13 @@
             <!-- CTA Row -->
             <div class="event-card-cta-row">
               ${isUpcoming ? (() => {
+                const deadlinePassed = SiteStore.isEventDeadlinePassed(evt);
                 const useBuiltIn = evt.registrationMode !== 'external';
-                const registerBtnHtml = useBuiltIn ? `
+                const registerBtnHtml = deadlinePassed ? `
+                  <button type="button" class="event-btn-concluded" disabled>
+                    Registration Deadline Passed
+                  </button>
+                ` : (useBuiltIn ? `
                   <button
                     type="button"
                     class="event-btn-register"
@@ -5533,7 +5561,7 @@
                     <span>Register Now</span>
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"></line><polyline points="12 5 19 12 12 19"></polyline></svg>
                   </a>
-                `;
+                `);
                 return `
                   ${registerBtnHtml}
                   <a 
@@ -6349,6 +6377,7 @@
       const regForm = document.getElementById('event-registration-form');
       if (regModal && regForm && !regForm.dataset.bound) {
         regForm.dataset.bound = 'true';
+        regForm.setAttribute('novalidate', 'true');
 
         const refreshRegModalPricing = () => {
           const evt = this._activeRegEvent;
@@ -6367,6 +6396,7 @@
 
           const finalFee = eligibleDiscount ? pricing.memberFee : pricing.baseFee;
           const discountApplied = eligibleDiscount && pricing.savings > 0;
+          const awaitingVerifyForDiscount = isMemberYes && !state.valid && pricing.savings > 0;
 
           const strikeEl = document.getElementById('reg-original-fee-strike');
           const finalEl = document.getElementById('reg-final-fee-display');
@@ -6383,19 +6413,30 @@
             finalEl.textContent = finalFee > 0 ? `₹${finalFee}` : 'Free';
           }
           if (pillEl) {
-            pillEl.textContent = discountApplied ? `✓ ${pricing.discountLabel} (Save ₹${pricing.savings})` : '';
-            pillEl.classList.toggle('hidden', !discountApplied);
+            pillEl.textContent = discountApplied
+              ? `✓ ${pricing.discountLabel} (Save ₹${pricing.savings})`
+              : (awaitingVerifyForDiscount ? `Verify ID for ₹${pricing.memberFee} Member Fee` : '');
+            pillEl.classList.toggle('hidden', !discountApplied && !awaitingVerifyForDiscount);
           }
           if (paymentSection) {
             paymentSection.classList.toggle('hidden', finalFee <= 0);
           }
           if (upiDisplay && finalFee > 0) {
-            const upiText = evt.upiId ? `UPI ID: ${this.escapeHtml(evt.upiId)}` : 'Pay at ISHMT TKMCE Desk / Event UPI';
-            const notesText = evt.paymentInstructions ? `<div style="margin-top:0.25rem;">${this.escapeHtml(evt.paymentInstructions)}</div>` : '';
-            upiDisplay.innerHTML = `<div style="font-weight:700; color:#8B0D1A;">Pay ₹${finalFee} &bull; ${upiText}</div>${notesText}`;
+            const verifyFirstBanner = awaitingVerifyForDiscount
+              ? `<div style="margin-bottom:0.45rem; padding:0.45rem 0.65rem; border-radius:6px; background:rgba(245,158,11,0.16); border:1px solid rgba(251,191,36,0.4); color:#FDE68A; font-size:0.78rem; font-weight:600;">Verify your ISHMT Member ID above before paying so your fee drops from ₹${pricing.baseFee} to ₹${pricing.memberFee}.</div>`
+              : '';
+            const safeUpi = evt.upiId ? this.escapeHtml(evt.upiId) : '';
+            const upiLine = safeUpi
+              ? `<span>UPI ID: <strong style="color:#FDE68A; font-family:monospace;">${safeUpi}</strong></span> <button type="button" class="reg-copy-upi-btn" data-copy-upi="${safeUpi}">Copy UPI</button>`
+              : '<span>Pay at ISHMT TKMCE Desk / Coordinator UPI</span>';
+            const notesText = evt.paymentInstructions ? `<div style="margin-top:0.35rem; color:#E5E7EB;">${this.escapeHtml(evt.paymentInstructions)}</div>` : '';
+            upiDisplay.innerHTML = `${verifyFirstBanner}<div style="display:flex; align-items:center; flex-wrap:wrap; gap:0.5rem; font-weight:700; color:#FFFFFF;"><span>Pay ₹${finalFee} &bull;</span> ${upiLine}</div>${notesText}`;
           }
           if (txInput) {
-            txInput.required = finalFee > 0;
+            txInput.required = finalFee > 0 && !awaitingVerifyForDiscount;
+            txInput.placeholder = evt.upiId
+              ? 'Enter 12-digit UTR / UPI Transaction ID'
+              : 'Enter UPI Transaction ID or type "DESK" if paying offline';
           }
         };
         this._refreshRegModalPricing = refreshRegModalPricing;
@@ -6413,57 +6454,96 @@
         const memberIdInput = document.getElementById('reg-member-id-input');
         const verifyBtn = document.getElementById('reg-verify-member-btn');
         const feedbackEl = document.getElementById('reg-member-verify-feedback');
+        let autoVerifyTimer = null;
+
+        const runMemberVerifyCheck = async () => {
+          const evt = this._activeRegEvent;
+          if (!evt || !memberIdInput) return null;
+          const rawId = memberIdInput.value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+          if (!rawId) return null;
+          if (verifyBtn) {
+            verifyBtn.disabled = true;
+            verifyBtn.textContent = 'Checking...';
+          }
+          if (feedbackEl) {
+            feedbackEl.textContent = '';
+            feedbackEl.className = 'reg-verify-feedback';
+          }
+          try {
+            const res = await SiteStore.verifyMemberId(rawId, evt.id);
+            if (res.valid && evt.oneDiscountPerMember !== false && res.alreadyClaimed) {
+              this._regMemberState = { valid: true, memberId: res.memberId, maskedName: res.maskedName, alreadyClaimed: true };
+              if (feedbackEl) {
+                feedbackEl.textContent = `Member ID ${res.memberId} (${res.maskedName}) was already used to claim a discount for this event.`;
+                feedbackEl.className = 'reg-verify-feedback is-error';
+              }
+            } else if (res.valid) {
+              this._regMemberState = { valid: true, memberId: res.memberId, maskedName: res.maskedName, alreadyClaimed: false };
+              if (feedbackEl) {
+                feedbackEl.textContent = `✓ Verified: ${res.maskedName} (${res.memberId}) — Member discount unlocked!`;
+                feedbackEl.className = 'reg-verify-feedback is-success';
+              }
+            } else {
+              this._regMemberState = { valid: false, memberId: '', maskedName: '', alreadyClaimed: false };
+              if (feedbackEl) {
+                feedbackEl.textContent = res.error || 'Member ID could not be verified.';
+                feedbackEl.className = 'reg-verify-feedback is-error';
+              }
+            }
+            return res;
+          } finally {
+            if (verifyBtn) {
+              verifyBtn.disabled = false;
+              verifyBtn.textContent = 'Verify ID';
+            }
+            refreshRegModalPricing();
+          }
+        };
 
         if (memberIdInput) {
           memberIdInput.addEventListener('input', () => {
+            if (autoVerifyTimer) clearTimeout(autoVerifyTimer);
             this._regMemberState = { valid: false, memberId: '', maskedName: '', alreadyClaimed: false };
             if (feedbackEl) {
               feedbackEl.textContent = '';
               feedbackEl.className = 'reg-verify-feedback';
             }
             refreshRegModalPricing();
+            const clean = memberIdInput.value.trim().replace(/[^A-Za-z0-9]/g, '');
+            if (clean.length >= 8) {
+              autoVerifyTimer = setTimeout(() => { runMemberVerifyCheck(); }, 450);
+            }
+          });
+          memberIdInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              if (autoVerifyTimer) clearTimeout(autoVerifyTimer);
+              runMemberVerifyCheck();
+            }
           });
         }
 
         if (verifyBtn) {
-          verifyBtn.addEventListener('click', async () => {
-            const evt = this._activeRegEvent;
-            if (!evt || !memberIdInput) return;
-            const rawId = memberIdInput.value.trim().toUpperCase();
-            verifyBtn.disabled = true;
-            verifyBtn.textContent = 'Checking...';
-            if (feedbackEl) {
-              feedbackEl.textContent = '';
-              feedbackEl.className = 'reg-verify-feedback';
-            }
-            try {
-              const res = await SiteStore.verifyMemberId(rawId, evt.id);
-              if (res.valid && evt.oneDiscountPerMember !== false && res.alreadyClaimed) {
-                this._regMemberState = { valid: true, memberId: res.memberId, maskedName: res.maskedName, alreadyClaimed: true };
-                if (feedbackEl) {
-                  feedbackEl.textContent = `Member ID ${res.memberId} (${res.maskedName}) was already used to claim a discount for this event.`;
-                  feedbackEl.className = 'reg-verify-feedback is-error';
-                }
-              } else if (res.valid) {
-                this._regMemberState = { valid: true, memberId: res.memberId, maskedName: res.maskedName, alreadyClaimed: false };
-                if (feedbackEl) {
-                  feedbackEl.textContent = `✓ Verified: ${res.maskedName} (${res.memberId}) — Member discount unlocked!`;
-                  feedbackEl.className = 'reg-verify-feedback is-success';
-                }
-              } else {
-                this._regMemberState = { valid: false, memberId: '', maskedName: '', alreadyClaimed: false };
-                if (feedbackEl) {
-                  feedbackEl.textContent = res.error || 'Member ID could not be verified.';
-                  feedbackEl.className = 'reg-verify-feedback is-error';
-                }
-              }
-            } finally {
-              verifyBtn.disabled = false;
-              verifyBtn.textContent = 'Verify ID';
-              refreshRegModalPricing();
-            }
+          verifyBtn.addEventListener('click', () => {
+            if (autoVerifyTimer) clearTimeout(autoVerifyTimer);
+            runMemberVerifyCheck();
           });
         }
+
+        regModal.addEventListener('click', (e) => {
+          const copyBtn = e.target.closest('[data-copy-upi]');
+          if (copyBtn) {
+            const upiVal = copyBtn.getAttribute('data-copy-upi') || '';
+            if (upiVal && navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(upiVal).then(() => {
+                copyBtn.textContent = 'Copied!';
+                setTimeout(() => { copyBtn.textContent = 'Copy UPI'; }, 1600);
+              }).catch(() => {});
+            }
+            return;
+          }
+          if (e.target === regModal) regModal.classList.add('hidden');
+        });
 
         regForm.addEventListener('submit', async (e) => {
           e.preventDefault();
@@ -6477,12 +6557,19 @@
           if (okEl) { okEl.textContent = ''; okEl.classList.add('hidden'); }
 
           const selectedRadio = regForm.querySelector('input[name="reg-is-member"]:checked');
+          const isMemberVal = selectedRadio ? selectedRadio.value : 'No';
+          const typedMemberId = (document.getElementById('reg-member-id-input')?.value || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+
+          if (isMemberVal === 'Yes' && typedMemberId && (!this._regMemberState || this._regMemberState.memberId !== typedMemberId || !this._regMemberState.valid)) {
+            await runMemberVerifyCheck();
+          }
+
           const payload = {
             Full_Name: document.getElementById('reg-full-name')?.value || '',
             Email: document.getElementById('reg-email')?.value || '',
             Phone: document.getElementById('reg-phone')?.value || '',
-            Is_Member: selectedRadio ? selectedRadio.value : 'No',
-            Member_ID: document.getElementById('reg-member-id-input')?.value || '',
+            Is_Member: isMemberVal,
+            Member_ID: typedMemberId,
             Transaction_ID: document.getElementById('reg-transaction-id')?.value || ''
           };
 
@@ -6513,10 +6600,6 @@
               submitBtn.textContent = 'Complete Registration';
             }
           }
-        });
-
-        regModal.addEventListener('click', (e) => {
-          if (e.target === regModal) regModal.classList.add('hidden');
         });
       }
 
@@ -6670,7 +6753,7 @@
         : rows;
 
       if (!filtered.length) {
-        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding:1.75rem; color:#6B7280;">No registrations found for this event yet.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="9" style="text-align:center; padding:1.75rem; color:#9CA3AF;">No registrations found for this event yet.</td></tr>';
         return;
       }
 
@@ -6681,14 +6764,14 @@
         const safeMemberId = this.escapeHtml(r.Member_ID || '');
         return `
           <tr>
-            <td title="${this.escapeHtml(r.Timestamp || '')}" style="font-size:0.75rem; color:#6B7280; white-space:nowrap;">${this.escapeHtml(tsDisplay)}</td>
-            <td style="font-weight:600; color:#111827;">${this.escapeHtml(r.Full_Name || '')}</td>
-            <td style="font-size:0.8rem;">${this.escapeHtml(r.Email || '')}</td>
-            <td style="font-size:0.8rem; white-space:nowrap;">${this.escapeHtml(r.Phone || '')}</td>
+            <td title="${this.escapeHtml(r.Timestamp || '')}" style="font-size:0.75rem; color:#9CA3AF; white-space:nowrap;">${this.escapeHtml(tsDisplay)}</td>
+            <td style="font-weight:600; color:#FFFFFF;">${this.escapeHtml(r.Full_Name || '')}</td>
+            <td style="font-size:0.8rem; color:#E5E7EB;">${this.escapeHtml(r.Email || '')}</td>
+            <td style="font-size:0.8rem; color:#E5E7EB; white-space:nowrap;">${this.escapeHtml(r.Phone || '')}</td>
             <td><span class="reg-member-badge ${r.Is_Member === 'Yes' ? 'yes' : 'no'}">${this.escapeHtml(r.Is_Member || 'No')}</span></td>
-            <td style="font-family:monospace; font-weight:700; color:#8B0D1A;">${safeMemberId || '—'}</td>
-            <td style="font-weight:700; color:#047857;">${feeVal > 0 ? `₹${feeVal}` : 'Free'}</td>
-            <td style="font-family:monospace; font-size:0.78rem;">${this.escapeHtml(r.Transaction_ID || 'FREE')}</td>
+            <td style="font-family:monospace; font-weight:700; color:#FCA5A5;">${safeMemberId || '—'}</td>
+            <td style="font-weight:700; color:#6EE7B7;">${feeVal > 0 ? `₹${feeVal}` : 'Free'}</td>
+            <td style="font-family:monospace; font-size:0.78rem; color:#F3F4F6;">${this.escapeHtml(r.Transaction_ID || 'FREE')}</td>
             <td>
               <button type="button" class="events-action-btn delete" data-action="delete-reg-row" data-reg-id="${safeId}" data-member-id="${safeMemberId}">Delete</button>
             </td>
