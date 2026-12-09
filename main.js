@@ -2289,6 +2289,16 @@
         this.isVerifiedAdmin = false;
         throw new Error('Account signed in, but is not authorized as Admin. Add its UID under /admins in Firebase Realtime Database or assign the admin custom claim.');
       }
+      if (!cred.user.emailVerified) {
+        try {
+          await cred.user.sendEmailVerification();
+        } catch (_) {}
+        await this.authInstance.signOut();
+        this.currentUser = null;
+        this.currentIdToken = null;
+        this.isVerifiedAdmin = false;
+        throw new Error(`Admin email (${cred.user.email}) is not verified yet. A verification link was just sent to your inbox — click it, then sign in again so cloud saves work.`);
+      }
       this.currentUser = cred.user;
       this.currentIdToken = await cred.user.getIdToken();
       this.isVerifiedAdmin = true;
